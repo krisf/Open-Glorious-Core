@@ -3,6 +3,9 @@ const state = {
   effects: {},
   effectColorGroups: {},
   devices: [],
+  // G20: stable USB port id of the currently selected board (null when
+  // ambiguous/unplugged). Two identical boards differ only here.
+  selectedDeviceId: null,
   customColor: { red: 255, green: 255, blue: 255 },
   picker: { hue: 0, saturation: 0, value: 1 },
   activeColorGroup: null,
@@ -372,11 +375,14 @@ function pickerHandleOffset(raw, dimension, radius) {
 // these markers and unit-tested headlessly by tests/test_macros_js.py (node).
 // The LOCAL STORE is the macro truth (this board cannot report macros back —
 // plan, live evidence 2026-11-15); nothing here ever claims a device read.
-// MacroID 0..9 render as M1..M10. Every step delay is an integer 1..65535 ms
-// with NO zero special case: the plan pins delay >= 1 everywhere, and this
-// writer REJECTS 0 upstream (store/API) rather than silently rewriting it —
-// clampStepDelay below is the UI-floor helper for fields and recorded
-// timestamps, not a policy that turns 0 into wire bytes.
+// MacroID 0..9 render as M1..M10. Every step delay is an integer 1..32767 ms
+// (15-bit firmware cap: bit 7 of byte 0 is the keydown flag; 0xFFFF collides
+// with Repeat-While-Holding). Use "Split long delays" (/api/macro/split) to
+// expand waits above 32767 ms into safe <=30000 ms steps. NO zero special
+// case: the plan pins delay >= 1 everywhere, and this writer REJECTS 0
+// upstream (store/API) rather than silently rewriting it — clampStepDelay
+// below is the UI-floor helper for fields and recorded timestamps, not a
+// policy that turns 0 into wire bytes.
 const MACRO_ID_COUNT = 10;
 // 82 = floor(248 payload bytes / 3 bytes per event) — the wire cap (plan).
 const MACRO_MAX_STEPS = 82;
@@ -442,7 +448,7 @@ function clampStepDelay(value) {
   const n = Math.round(Number(value));
   if (!Number.isFinite(n)) return 1;
   if (n < 1) return 1;
-  return n > 65535 ? 65535 : n;
+  return n > 32767 ? 32767 : n;
 }
 
 // Recorded gaps are MEASUREMENTS (performance.now deltas), so they clamp;
@@ -932,8 +938,13 @@ function applyPayload(payload) {
   state.effects = payload.effects || state.effects;
   state.effectColorGroups = payload.effect_color_groups || state.effectColorGroups;
   state.devices = payload.devices || [];
+  state.selectedDeviceId = payload.selected_device
+    || state.devices.find((d) => d.selected)?.device_id
+    || (state.devices.length === 1 ? state.devices[0].device_id : null);
 
-  const selectedDevice = state.devices[0] || null;
+  const selectedDevice = state.devices.find(
+    (d) => d.device_id === state.selectedDeviceId,
+  ) || state.devices[0] || null;
   const selectedName = selectedDevice?.name || "No Device Detected";
   const activeEffect = payload.state?.effect;
 
@@ -1009,10 +1020,13 @@ function renderDevices(backendName) {
   }
 
   els.deviceList.innerHTML = "";
-  state.devices.forEach((device, index) => {
-    const card = document.createElement("div");
+  state.devices.forEach((device) => {
+    const card = document.createElement("button");
+    card.type = "button";
     card.className = "device-card";
-    card.classList.toggle("is-active", index === 0);
+    const isSelected = device.device_id === state.selectedDeviceId;
+    card.classList.toggle("is-active", isSelected);
+    card.dataset.deviceId = device.device_id || "";
     // G18 F5: the raw hidraw paths are developer detail — collapsed out of
     // the card's face, one structured line per path (no mid-token wrapping).
     const hidrawItems = (device.hidraws || [])
@@ -1021,16 +1035,40 @@ function renderDevices(backendName) {
     const details = hidrawItems
       ? `<details class="device-details"><summary>Device details</summary><ul>${hidrawItems}</ul></details>`
       : "";
+    const portLabel = device.device_id
+      ? `<span class="device-card-port">USB port ${device.device_id}${isSelected ? " · Selected" : " · click to select"}</span>`
+      : "";
     card.innerHTML = `
       <img src="./assets/gmmkpro-selected.svg" alt="GMMK Pro icon">
       <div>
         <strong>${device.name}</strong>
+        ${portLabel}
         <span class="device-card-subtitle" title="${backendName}">${backendName}</span>
         ${details}
       </div>
     `;
+    if (device.device_id) {
+      card.addEventListener("click", () => selectDevice(device.device_id));
+    }
     els.deviceList.appendChild(card);
   });
+}
+
+async function selectDevice(deviceId) {
+  if (!deviceId || deviceId === state.selectedDeviceId) return;
+  try {
+    const response = await fetch("/api/device/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id: deviceId }),
+    });
+    const payload = await response.json();
+    if (payload && typeof payload === "object") {
+      applyPayload(payload);
+    }
+  } catch (err) {
+    setText(els.statusMessage, `Device selection failed: ${err.message || err}`);
+  }
 }
 
 function renderDeviceMeta(device) {
@@ -2355,6 +2393,7 @@ const macroEl = {
   stepDown: document.getElementById("macro-step-down"),
   stepDelay: document.getElementById("macro-step-delay"),
   stepAdd: document.getElementById("macro-step-add"),
+  splitDelays: document.getElementById("macro-split-delays"),
   save: document.getElementById("macro-save"),
   status: document.getElementById("macro-status"),
   footer: document.querySelector(".macro-footer-note"),
@@ -2549,10 +2588,10 @@ function saveMacro() {
   }
   for (let i = 0; i < steps.length; i += 1) {
     const d = steps[i].delay;
-    if (!Number.isInteger(d) || d < 1 || d > 65535) {
+    if (!Number.isInteger(d) || d < 1 || d > 32767) {
       // Deliberate REJECT, not a silent rewrite: the store refuses delay 0
       // (plan) and the UI must not pretend a fixed-up value was saved.
-      setMacroStatus(`Step ${i + 1}: delay must be a whole number 1..65535 ms — `
+      setMacroStatus(`Step ${i + 1}: delay must be a whole number 1..32767 ms — `
         + "nothing was saved.");
       return;
     }
@@ -2680,11 +2719,11 @@ function renderMacroSteps() {
     const delay = document.createElement("input");
     delay.type = "number";
     delay.min = "1";
-    delay.max = "65535";
+    delay.max = "32767";
     delay.step = "1";
     delay.className = "macro-step-delay";
     delay.value = String(step.delay);
-    delay.title = "Milliseconds to wait AFTER emitting this step (1..65535)";
+    delay.title = "Milliseconds to wait AFTER emitting this step (1..32767)";
     // G19B-FIX1 F3: the bare number is self-describing — a muted 'ms' suffix
     // sits beside it — and every delay input carries an aria-label.
     delay.setAttribute("aria-label", `Step ${i + 1} delay in milliseconds`);
@@ -2696,9 +2735,9 @@ function renderMacroSteps() {
     delayCell.append(delay, delayUnit);
     delay.addEventListener("change", () => {
       const raw = Number(delay.value);
-      if (!Number.isInteger(raw) || raw < 1 || raw > 65535) {
+      if (!Number.isInteger(raw) || raw < 1 || raw > 32767) {
         delay.value = String(step.delay);
-        setMacroStatus("Delay must be a whole number 1..65535 ms — 0 is "
+        setMacroStatus("Delay must be a whole number 1..32767 ms — 0 is "
           + "rejected, never rewritten.");
         return;
       }
@@ -2843,8 +2882,8 @@ if (macroEl.stepAdd) {
       return;
     }
     const raw = Number(macroEl.stepDelay.value);
-    if (!Number.isInteger(raw) || raw < 1 || raw > 65535) {
-      setMacroStatus("Delay must be a whole number 1..65535 ms.");
+    if (!Number.isInteger(raw) || raw < 1 || raw > 32767) {
+      setMacroStatus("Delay must be a whole number 1..32767 ms.");
       return;
     }
     macro.draft.steps.push({
@@ -2857,6 +2896,28 @@ if (macroEl.stepAdd) {
   });
 }
 if (macroEl.save) macroEl.save.addEventListener("click", saveMacro);
+if (macroEl.splitDelays) macroEl.splitDelays.addEventListener("click", splitMacroLongDelays);
+
+async function splitMacroLongDelays() {
+  if (macro.selectedId === null || !macro.draft || macro.busy || macro.recording) return;
+  const steps = macro.draft.steps;
+  if (!steps.length) {
+    setMacroStatus("Add at least one step first.");
+    return;
+  }
+  const result = await postMacroRoute("/api/macro/split", {
+    events: steps.map((s) => ({ down: s.down, code: s.code, delay: s.delay })),
+  });
+  if (!result.ok) {
+    setMacroStatus(result.message || "Could not split delays.");
+    return;
+  }
+  macro.draft.steps = (result.events || []).map((e) => ({
+    down: Boolean(e.down), code: Number(e.code), delay: Number(e.delay),
+  }));
+  setMacroStatus(result.message || "Long delays split.");
+  renderMacroSteps();
+}
 if (macroEl.apply) macroEl.apply.addEventListener("click", writeKeymapBuffer);
 if (macroEl.repeatGroup) {
   macroEl.repeatGroup.addEventListener("change", () => {

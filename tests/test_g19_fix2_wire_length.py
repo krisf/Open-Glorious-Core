@@ -144,7 +144,7 @@ def test_macro_type_table_wire_is_256(wired) -> None:
     wire = sent[0]
     assert len(wire) == G19_WIRE_LENGTH == 256
     assert wire[0] == 0x07 and wire[1] == CMD_MACRO_TYPE_TABLE
-    assert wire[2] == 3 and wire[3] == 4, "profile+1 / layer+1 selectors intact"
+    assert wire[2] == 2 and wire[3] == 3, "1-based profile/layer selectors as passed (G21)"
     # slot 119 pair sits at [8+238..239] — the HIGHEST table bytes, fully
     # inside the 256-byte wire; slot 58 carries FF FF.
     assert wire[8 + 119 * 2 : 8 + 119 * 2 + 2] == bytes([0x00, 0x01])

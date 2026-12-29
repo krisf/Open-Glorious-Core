@@ -91,7 +91,7 @@ PER_KEY_BLOCK_KEYS = frozenset({"enabled", "brightness", "slots", "applied"})
 #
 #   "macros":      {"<0..9>": {"name": str <=24 printable, "repeat": 0|1|2,
 #                              "events": [{"down": bool, "code": 0..0xFE,
-#                                          "delay": 1..65535}, ... 1..82]}}
+#                                          "delay": 1..32767}, ... 1..82]}}
 #   "macro_slots": {"<slot 0..119>": <MacroID 0..9>}
 #
 # MacroID 0..9 shows in the UI as M1..M10. Delay ZERO is REJECTED here at the
@@ -105,7 +105,10 @@ MACRO_NAME_MAX = 24
 MACRO_EVENT_MIN = 1
 MACRO_EVENT_MAX = 82  # 248-byte cmd-0x05 payload // 3-byte events
 MACRO_DELAY_MIN = 1
-MACRO_DELAY_MAX = 0xFFFF
+# WB5092 firmware delay field is 15-bit (bit 7 of byte 0 is the keydown
+# flag); 0xFFFF also collides with Repeat-While-Holding. Use the app's
+# "Split long delays" action for waits > 32767 ms.
+MACRO_DELAY_MAX = 0x7FFF
 MACRO_EVENT_KEYS = frozenset({"down", "code", "delay"})
 MACRO_BLOCK_KEYS = frozenset({"name", "repeat", "events"})
 
@@ -208,7 +211,7 @@ def validate_per_key(value: Any) -> dict[str, Any]:
 
 
 def validate_macro_event(value: Any, where: str) -> dict[str, Any]:
-    """One macro step: {"down": bool, "code": 0..0xFE, "delay": 1..65535}.
+    """One macro step: {"down": bool, "code": 0..0xFE, "delay": 1..32767}.
 
     Delay ZERO is rejected (the store keeps the operator's authored timing
     exactly; the wire encoder rejects it too — see backend

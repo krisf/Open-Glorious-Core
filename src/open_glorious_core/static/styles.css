@@ -123,6 +123,18 @@ output {
     border-radius: 18px;
     border: 1px solid transparent;
     background: rgba(255, 255, 255, 0.04);
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    width: 100%;
+}
+
+.device-card-port {
+    display: block;
+    font-size: 11px;
+    opacity: 0.65;
+    margin-top: 2px;
 }
 
 .device-card.is-active {

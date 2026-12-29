@@ -11,8 +11,10 @@ truth, do NOT re-derive):
 * Delay must be >= 1. The vendor clamps zero/negative deltas to 1 — THIS
   writer REJECTS delay < 1 instead (decision documented in backend.py and
   store.py: the store keeps the operator's authored timing exactly).
-* Macro type table = cmd 0x04, 264 bytes, [2]=profile+1, [3]=layer+1 (same
-  1-based convention as cmd 0x03), two bytes PER SLOT from [8] (big-endian
+* Macro type table = cmd 0x04, 264 bytes, [2]=profile, [3]=layer (1-based —
+  the same wire convention as cmd 0x03; vendor `iProfile+1` with 0-based
+  internals == our passed value; G21 removed an off-by-one +1 here),
+  two bytes PER SLOT from [8] (big-endian
   u16): repeat 0 "No Repeat" -> 0x0001, 1 "Repeat While Holding" -> 0xFFFF,
   2 "Toggle" -> 0x0000; unassigned slots stay 0x0000. With NO macro-assigned
   key the vendor does not build the buffer at all — so we send NOTHING.
@@ -109,6 +111,10 @@ def _controller(fake_hid, monkeypatch: pytest.MonkeyPatch):
     backend = StockGmmkProBackend(hidraw=Path("/dev/hidraw-fake"))
     monkeypatch.setattr(app_module, "create_backend", lambda: backend)
     monkeypatch.setattr(app_module, "detect_gmmk_pro", lambda: [DEVICE])
+    # G20: vendor frame/commit pauses are real wall-clock delays on hardware;
+    # zero them in the device-free suite so tests stay fast.
+    monkeypatch.setattr(app_module, "MACRO_FRAME_PAUSE", 0.0)
+    monkeypatch.setattr(app_module, "MACRO_COMMIT_PAUSE", 0.0)
     return app_module.OpenGloriousCoreWebController(), backend, fake_hid
 
 
@@ -180,10 +186,14 @@ def test_delay_zero_is_rejected_not_clamped():
         build_macro_events_bytes([{"down": True, "code": 0x04, "delay": 0}])
     with pytest.raises(BackendError):
         build_macro_events_bytes([{"down": True, "code": 0x04, "delay": -5}])
-    # Upper clamp 65535 is the wire maximum: accepted; one more rejected.
-    build_macro_events_bytes([{"down": True, "code": 0x04, "delay": 65535}])
+    # G20: 0x7FFF (32767 ms) is the 15-bit wire maximum (bit 7 of byte 0 is
+    # the keydown flag); 32768 corrupts the firmware timer and 0xFFFF also
+    # collides with the Repeat-While-Holding sentinel.
+    build_macro_events_bytes([{"down": True, "code": 0x04, "delay": 32767}])
     with pytest.raises(BackendError):
-        build_macro_events_bytes([{"down": True, "code": 0x04, "delay": 65536}])
+        build_macro_events_bytes([{"down": True, "code": 0x04, "delay": 32768}])
+    with pytest.raises(BackendError):
+        build_macro_events_bytes([{"down": True, "code": 0x04, "delay": 65535}])
 
 
 def test_event_shape_rejects():
@@ -205,7 +215,7 @@ def test_event_shape_rejects():
 def test_type_table_report_pinned_profile2_layer3_slots58_12(backend):
     report = backend._build_macro_type_table_report(2, 3, {58: 1, 12: 0})
     assert len(report) == MACRO_REPORT_LENGTH == 264
-    assert bytes(report[:4]) == bytes([0x07, 0x04, 0x03, 0x04])  # profile+1, layer+1
+    assert bytes(report[:4]) == bytes([0x07, 0x04, 0x02, 0x03])  # 1-based profile/layer as passed
     # Repeat 1 = 0xFFFF big-endian at slot 58 -> FF FF at [8+116..117].
     assert report[124] == 0xFF and report[125] == 0xFF
     # Repeat 0 = 0x0001 BIG-ENDIAN at slot 12 -> 00 01 at [8+24..25]
@@ -428,7 +438,7 @@ def test_apply_stages_macros_in_plan_order(fake_hid, monkeypatch):
     assert result["ok"] is True
 
     cmds = [r[1] for r in fake.capture]
-    assert cmds == [0x01, 0x03, 0x04, 0x05, 0x01]  # bind, matrix, table, data, re-assert
+    assert cmds == [0x01, 0x03, 0x04, 0x05, 0x01, 0x01]  # + vendor double commit
 
     matrix = fake.matrices[-1]
     # Macro cell: type 0x05 at [8+20], code = MacroID 3 at [128+20].
@@ -444,7 +454,7 @@ def test_apply_stages_macros_in_plan_order(fake_hid, monkeypatch):
         assert matrix[128 + slot] == wire_types[slot] == codes[slot], slot
 
     table = _cmd_reports(fake, CMD_MACRO_TYPE_TABLE)[-1]
-    assert bytes(table[:4]) == bytes([0x07, 0x04, 0x02, 0x02])  # profile1/layer1 +1
+    assert bytes(table[:4]) == bytes([0x07, 0x04, 0x01, 0x01])  # profile1/layer1 (1-based wire)
     lo = 8 + 20 * 2
     assert (table[lo], table[lo + 1]) == (0xFF, 0xFF)  # repeat 1, big-endian
     assert not any(table[i] for i in range(8, 248) if i not in (lo, lo + 1))
@@ -455,9 +465,10 @@ def test_apply_stages_macros_in_plan_order(fake_hid, monkeypatch):
     # G19-FIX2: scan the WIRE (256), not the 264-byte builder buffer.
     assert all(not data[i] for i in range(17, len(data)))
 
-    # Bind + trailing re-assert both name the same pair (raw 1-based values).
+    # Bind + both trailing commits name the same pair (raw 1-based values).
     binds = _cmd_reports(fake, 0x01)
-    assert bytes(binds[0][:4]) == bytes(binds[1][:4]) == bytes([0x07, 0x01, 0x01, 0x01])
+    assert len(binds) == 3
+    assert all(bytes(b[:4]) == bytes([0x07, 0x01, 0x01, 0x01]) for b in binds)
 
     # Store kept the RAW code at slot 20 (the MacroID is wire-only).
     block = store.get_layer(store.load(), SERIAL, 1, 1)
@@ -473,7 +484,7 @@ def test_apply_stored_unassigned_macro_still_sends_0x05_only(fake_hid, monkeypat
     assert _apply(controller, FACTORY)["ok"]
     # No assignment -> NO 0x04; stored non-empty macro -> one 0x05 (+re-assert).
     cmds = [r[1] for r in fake.capture]
-    assert cmds == [0x01, 0x03, 0x05, 0x01]
+    assert cmds == [0x01, 0x03, 0x05, 0x01, 0x01]
     data = _cmd_reports(fake, CMD_MACRO_DATA)[-1]
     assert data[2] == 0
 
@@ -511,7 +522,7 @@ def test_reset_keymap_clears_assignments_keeps_library(fake_hid, monkeypatch):
     # Wire: no 0x04 (nothing assigned), stored macro still ships (0x05),
     # trailing re-assert because a macro report went out.
     cmds = [r[1] for r in fake.capture]
-    assert cmds == [0x01, 0x03, 0x05, 0x01]
+    assert cmds == [0x01, 0x03, 0x05, 0x01, 0x01]
     matrix = fake.matrices[-1]
     assert 0x05 not in matrix[8:128]  # no macro-typed cells left
 
@@ -568,7 +579,7 @@ def test_apply_all_three_repeat_modes_and_macro_id_order(fake_hid, monkeypatch):
     assert _apply(controller, codes)["ok"]
 
     cmds = [r[1] for r in fake.capture]
-    assert cmds == [0x01, 0x03, 0x04, 0x05, 0x05, 0x05, 0x01]
+    assert cmds == [0x01, 0x03, 0x04, 0x05, 0x05, 0x05, 0x01, 0x01]
 
     table = _cmd_reports(fake, CMD_MACRO_TYPE_TABLE)[-1]
     assert (table[8 + 20 * 2], table[8 + 20 * 2 + 1]) == (0x00, 0x01)  # repeat 0

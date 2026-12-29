@@ -24,8 +24,10 @@ from .backend import (
     BackendError,
     KeymapEntry,
     create_backend,
+    create_targeted_backend,
+    split_long_macro_delays,
 )
-from .device import HidDevice, detect_gmmk_pro
+from .device import HidDevice, _has_config_signature, detect_gmmk_pro
 from .keycodes import (
     all_assignable_codes,
     code_aliases,
@@ -38,6 +40,11 @@ STATIC_DIR = Path(__file__).with_name("static")
 ICON_PATH = STATIC_DIR / "assets" / "open-glorious-core-icon.ico"
 DATA_DIR = Path(__file__).with_name("data")
 HOST = "127.0.0.1"
+
+# G20: vendor CORE 2.1.23 / wheelguard frame spacing (DELAY_KEYS / DELAY_LONG).
+# Module constants so the device-free test suite can zero them.
+MACRO_FRAME_PAUSE = 0.15
+MACRO_COMMIT_PAUSE = 0.55
 
 # Keymap panel constants. The types table ships as the packaged factory
 # default; G15: writes NEVER send it verbatim — the controller pairs every
@@ -464,16 +471,23 @@ def _group_devices(devices: list[HidDevice]) -> list[dict[str, object]]:
                 "name": device.name,
                 "vendor_id": device.vendor_id,
                 "product_id": device.product_id,
+                # Stable USB port identity — also the local store's device key.
+                # Two identical boards share name/VID/PID but differ here.
                 "physical_id": device.physical_id,
+                "device_id": device.physical_id,
                 "hidraws": [],
                 "interfaces": [],
+                "config_hidraw": None,
+                "selected": False,
             }
         grouped[key]["hidraws"].append(device.hidraw)
         grouped[key]["interfaces"].append(device.interface_id)
+        if grouped[key]["config_hidraw"] is None and _has_config_signature(device.hidraw):
+            grouped[key]["config_hidraw"] = Path(device.hidraw).name
 
     for entry in grouped.values():
         entry["hidraws"] = sorted(entry["hidraws"])
-        entry["interfaces"] = sorted(entry["interfaces"])
+        entry["interfaces"] = sorted(set(entry["interfaces"]))
 
     return list(grouped.values())
 
@@ -508,6 +522,10 @@ class _VerifyArmed:
 class OpenGloriousCoreWebController:
     def __init__(self) -> None:
         self.backend = create_backend()
+        # Multi-device target: stable USB port path (physical_id). None on
+        # legacy single-board use; when set, EVERY device IO and store write
+        # is bound to that exact board and refused if it disappears/renumbers.
+        self.target_device_id: str | None = self._resolve_initial_target()
         # One HID conversation at a time: ThreadingHTTPServer hands every
         # request its own thread, and the feature-report interface is a
         # single shared device — never interleave report exchanges.
@@ -525,10 +543,150 @@ class OpenGloriousCoreWebController:
         # (surfaced in every verify payload; G12 plan item 3 "log line").
         self.app_log: list[str] = []
 
+    def _resolve_initial_target(self) -> str | None:
+        """Derive the target board id only when ONE board is connected.
+
+        With two identical boards, auto-detect picking lexically-first hidraw
+        is arbitrary and dangerous — require explicit selection instead.
+        """
+        grouped = _group_devices(detect_gmmk_pro())
+        if len(grouped) != 1:
+            return getattr(self.backend, "device_id", None)
+        only = grouped[0]
+        hidraw = getattr(self.backend, "hidraw", None)
+        if hidraw is None or Path(str(only.get("config_hidraw") or "")).name == Path(hidraw).name:
+            return str(only["device_id"])
+        return getattr(self.backend, "device_id", None)
+
+    def _assert_target_consistent(self) -> None:
+        """Fail loud if the selected board was unplugged or hidraw renumbered.
+
+        Never let a stale /dev/hidrawN path drift onto another identical board
+        after a replug. Fake backends (hidraw=None) skip this check.
+        """
+        hidraw = getattr(self.backend, "hidraw", None)
+        target = self.target_device_id or getattr(self.backend, "device_id", None)
+        if hidraw is None or target is None:
+            return
+        match = next(
+            (
+                d
+                for d in _group_devices(detect_gmmk_pro())
+                if d["device_id"] == target
+            ),
+            None,
+        )
+        if match is None:
+            raise BackendError(
+                f"Target board {target} is no longer connected — refusing writes."
+            )
+        current = match.get("config_hidraw")
+        if current and Path(current).name != Path(hidraw).name:
+            raise BackendError(
+                f"Target board {target} moved from {Path(hidraw).name} to "
+                f"{Path(current).name} (USB renumber) — re-select the board before writing."
+            )
+
     def _backend_io(self, call, *args):
         """Run one backend (HID-touching) call under the controller lock."""
         with self._io_lock:
+            self._assert_target_consistent()
             return call(*args)
+
+    def _load_store_into_backend(self, serial: str) -> None:
+        """Restore this board's saved settings into a freshly selected backend.
+
+        The WB5092 cannot read back lighting/macros/win-lock, so the local
+        store is the truth. Loading only the selected board's record keeps
+        two identical boards from sharing state.
+        """
+        doc = store.load()
+        device = doc.get("devices", {}).get(serial, {})
+        # Preserve the board's ACTIVE profile/layer (sync'd from hardware in
+        # __init__): stored settings for other profiles/layers load into the
+        # in-memory model only, NOT into the device's active slot.
+        active_profile = self.backend.profile
+        active_layer = self.backend.layer
+        for profile_key, prof in sorted(device.get("profiles", {}).items()):
+            for layer_key, block in sorted(prof.get("layers", {}).items()):
+                settings = block.get("settings") or {}
+                if not settings:
+                    continue
+                self.backend.profile = int(profile_key)
+                self.backend.layer = int(layer_key)
+                backend_state = getattr(self.backend, "state", None)
+                for attr in ("brightness", "speed", "effect"):
+                    if attr in settings and backend_state is not None:
+                        setattr(backend_state, attr, int(settings[attr]))
+                if "color_name" in settings:
+                    self.backend.color_name = str(settings["color_name"])
+                    rgb = self.backend.COLOR_MAP.get(self.backend.color_name)
+                    if rgb is not None:
+                        self.backend.color_rgb = tuple(int(c) for c in rgb)
+                for attr in ("polling_rate", "input_latency_ms", "side_lights", "win_lock"):
+                    if attr in settings and hasattr(self.backend, attr):
+                        setattr(self.backend, attr, settings[attr])
+                if "per_key" in settings and hasattr(self.backend, "per_key"):
+                    try:
+                        self.backend.per_key = store.validate_per_key(settings["per_key"])
+                    except (store.StoreError, TypeError, ValueError):
+                        pass
+                self._log_line(
+                    f"loaded stored settings for {serial} profile {profile_key} "
+                    f"layer {layer_key}"
+                )
+        self.backend.profile = active_profile
+        self.backend.layer = active_layer
+
+    def select_device(self, payload: Any) -> dict[str, Any]:
+        """POST /api/device/select {"device_id": "<physical_id>"}.
+
+        Explicitly bind the controller to ONE board's config hidraw, load THAT
+        board's local store state, and refuse any write to the other board.
+        """
+        device_id = payload.get("device_id") if isinstance(payload, dict) else payload
+        if not isinstance(device_id, str) or not device_id:
+            return {"ok": False, "message": "device_id must be a non-empty string."}
+        match = next(
+            (
+                d
+                for d in _group_devices(detect_gmmk_pro())
+                if d["device_id"] == device_id
+            ),
+            None,
+        )
+        if match is None:
+            return {
+                "ok": False,
+                "message": f"Board {device_id!r} is not connected.",
+                "selected_device": self.target_device_id,
+            }
+        config_hidraw = match.get("config_hidraw")
+        if not config_hidraw:
+            return {
+                "ok": False,
+                "message": f"Board {device_id!r} has no CORE feature-report interface.",
+                "selected_device": self.target_device_id,
+            }
+        try:
+            new_backend = create_targeted_backend(
+                f"/dev/{Path(config_hidraw).name}", device_id
+            )
+        except BackendError as exc:
+            return {"ok": False, "message": str(exc)}
+        with self._io_lock:
+            self.backend = new_backend
+            self.target_device_id = device_id
+            # Any armed verify timer belonged to the previously selected board.
+            self._verify_armed = None
+            self._verify_state = None
+            self._verify_banner = None
+            self._load_store_into_backend(device_id)
+            self._log_line(
+                f"selected board {device_id} via /dev/{config_hidraw} "
+                f"(other boards untouched)"
+            )
+        return self.get_state()
 
     # -- G12: app log + last-good insurance ---------------------------------
 
@@ -827,6 +985,11 @@ class OpenGloriousCoreWebController:
     def get_state(self) -> dict[str, Any]:
         devices = detect_gmmk_pro()
         grouped_devices = _group_devices(devices)
+        selected_id = self.target_device_id or getattr(self.backend, "device_id", None)
+        if not selected_id and len(grouped_devices) == 1:
+            selected_id = str(grouped_devices[0]["device_id"])
+        for entry in grouped_devices:
+            entry["selected"] = entry["device_id"] == selected_id
         # G19B: the macro library + assignments ride EVERY /api/state payload
         # (top-level, next to "devices"). THE STORE IS THE TRUTH: the board
         # cannot report macros back (blank GET shadow, live evidence
@@ -843,6 +1006,24 @@ class OpenGloriousCoreWebController:
                 "message": "No GMMK Pro detected in /sys/class/hidraw.",
                 "backend": self.backend.name,
                 "devices": [],
+                "selected_device": None,
+                "state": None,
+                "macros": macros,
+                "macro_slots": macro_slots,
+            }
+
+        if len(grouped_devices) > 1 and selected_id not in {
+            d["device_id"] for d in grouped_devices
+        }:
+            return {
+                "ok": False,
+                "message": (
+                    f"{len(grouped_devices)} GMMK boards detected; select one by "
+                    "USB port (device_id) before reading or writing."
+                ),
+                "backend": self.backend.name,
+                "devices": grouped_devices,
+                "selected_device": None,
                 "state": None,
                 "macros": macros,
                 "macro_slots": macro_slots,
@@ -854,6 +1035,7 @@ class OpenGloriousCoreWebController:
                 "message": self.backend.install_hint(),
                 "backend": self.backend.name,
                 "devices": grouped_devices,
+                "selected_device": selected_id,
                 "state": None,
                 "macros": macros,
                 "macro_slots": macro_slots,
@@ -867,18 +1049,26 @@ class OpenGloriousCoreWebController:
                 "message": str(exc),
                 "backend": self.backend.name,
                 "devices": grouped_devices,
+                "selected_device": selected_id,
                 "state": None,
                 "macros": macros,
                 "macro_slots": macro_slots,
             }
 
-        selected = grouped_devices[0]
+        selected = next(
+            (d for d in grouped_devices if d["device_id"] == selected_id),
+            grouped_devices[0],
+        )
         hidraws = ", ".join(selected["hidraws"])
         return {
             "ok": True,
-            "message": f"Connected to {selected['name']} across {hidraws} using {self.backend.name}.",
+            "message": (
+                f"Connected to {selected['name']} ({selected['device_id']}) "
+                f"across {hidraws} using {self.backend.name}."
+            ),
             "backend": self.backend.name,
             "devices": grouped_devices,
+            "selected_device": selected["device_id"],
             "macros": macros,
             "macro_slots": macro_slots,
             "state": {
@@ -1184,9 +1374,20 @@ class OpenGloriousCoreWebController:
     # store NEVER touches the device — it is a local file only.
 
     def _device_serial(self) -> str | None:
-        """Store key of the connected device (its USB physical serial)."""
-        devices = detect_gmmk_pro()
-        return devices[0].physical_id if devices else None
+        """Store key of the SELECTED device (its stable USB physical_id).
+
+        NEVER ``devices[0]``: with two identical boards that silently routes
+        the second board's settings/macros into the first board's store record.
+        Ambiguity (multiple boards, no target) returns None so writes refuse.
+        """
+        grouped = _group_devices(detect_gmmk_pro())
+        target = self.target_device_id or getattr(self.backend, "device_id", None)
+        ids = {d["device_id"] for d in grouped}
+        if target and target in ids:
+            return str(target)
+        if len(grouped) == 1:
+            return str(grouped[0]["device_id"])
+        return None
 
     def _per_key_mirror(self) -> dict[str, Any] | None:
         """JSON-safe deep copy of the backend per-key block (G19A).
@@ -1323,23 +1524,20 @@ class OpenGloriousCoreWebController:
         return serial, profile, layer, macros, macro_slots
 
     def _macro_stage(self, profile: int, layer: int) -> None:
-        """G19B apply stage — runs INSIDE the io lock right after the
+        """G19B/G20 apply stage — runs INSIDE the io lock right after the
         bind-first matrix write (``_bind_first_matrix_write(after=...)``).
 
-        Plan apply order: bind (0x01) -> matrix (0x03) -> cmd 0x04 ONLY when
+        Plan order: bind (0x01) -> matrix (0x03) -> cmd 0x04 ONLY when
         at least one key currently carries a macro (vendor: the type buffer
         is not even built otherwise) -> ONE cmd 0x05 per stored macro in
-        MacroID order (every stored macro is non-empty — the API refuses
-        empty ones — and CORE re-pushes the whole library, assigned or not)
-        -> re-assert the profile bind (cmd 0x01) ONLY when macro reports
-        actually went out: a pair without macros must emit the exact HEAD
-        byte sequence (hard rule 3), and the re-assert exists because 0x04
-        carries its own profile/layer selectors — the board is left bound to
-        exactly the pair the banner names.
+        MacroID order -> re-assert the profile bind (cmd 0x01) TWICE with
+        550 ms spacing (CORE 2.1.23 / wheelguard `DELAY_LONG`, device-proven
+        on WB5092 2026-12-28). With zero macros nothing extra goes out: the
+        emitted sequence stays byte-identical to HEAD.
 
-        The re-assert rides the same blank-mirror caveat as the initial bind
-        (change_profile verifies via the GET mirror this board answers
-        blank): a failed verification is logged, never fatal.
+        Frame spacing follows CORE 2.1.23: 150 ms between 0x04/0x05/0x03,
+        550 ms between the two final commits. Delays are module constants so
+        device-free tests can zero them.
         """
         macros, macro_slots = self._macro_store_view(profile, layer)
         assignments: dict[int, int] = {}
@@ -1355,6 +1553,7 @@ class OpenGloriousCoreWebController:
             )
             self.backend.write_macro_type_table(profile, layer, assignments)
             sent += 1
+            time.sleep(MACRO_FRAME_PAUSE)
         for macro_id_key in sorted(macros, key=int):
             # Store is the truth: content was validated on save, there is no
             # readback to compare against afterwards.
@@ -1362,16 +1561,22 @@ class OpenGloriousCoreWebController:
                 int(macro_id_key), macros[macro_id_key]["events"]
             )
             sent += 1
+            time.sleep(MACRO_FRAME_PAUSE)
         if not sent:
             return
         self._log_line(
             f"macro stage: {sent} macro report(s) sent — macros live on "
             "this computer, the board cannot report them back"
         )
-        try:
-            self.backend.change_profile(profile, layer)
-        except BackendError as exc:
-            self._log_line(f"macro stage: profile re-assert unverified ({exc})")
+        # CORE 2.1.23 / wheelguard: commit twice with 550 ms spacing after
+        # macro/key changes on GMMK Pro (commit_keys=True). The first commit
+        # also re-asserts the profile/layer selectors carried by cmd 0x04.
+        for commit_no in (1, 2):
+            try:
+                self.backend.change_profile(profile, layer)
+            except BackendError as exc:
+                self._log_line(f"macro stage: commit {commit_no} unverified ({exc})")
+            time.sleep(MACRO_COMMIT_PAUSE)
 
     def _store_clear_macro_slots(self, profile: int, layer: int) -> None:
         """Factory-reset companion: clearing the keymap ALSO clears every
@@ -1399,7 +1604,21 @@ class OpenGloriousCoreWebController:
             return "id must be between 0 and 9 (macro keys M1..M10)."
         return value
 
-    def _macro_event_error(self, event: Any, where: str) -> str | None:
+    def _target_write_error(self) -> str | None:
+        """Refuse ALL writes when multiple boards exist and none is selected."""
+        grouped = _group_devices(detect_gmmk_pro())
+        if len(grouped) <= 1:
+            return None
+        target = self.target_device_id or getattr(self.backend, "device_id", None)
+        if target in {d["device_id"] for d in grouped}:
+            return None
+        return (
+            f"{len(grouped)} GMMK boards detected — select a target board "
+            "(POST /api/device/select) before reading or writing."
+        )
+
+    @staticmethod
+    def _macro_event_error(event: Any, where: str) -> str | None:
         """Structural check (store validator) + the keycodes CATALOG check
         the store deliberately leaves to the API (import-free module rule):
         every macro event code must be a key this board can carry."""
@@ -1418,6 +1637,9 @@ class OpenGloriousCoreWebController:
     def macro_save(self, payload: Any) -> dict[str, Any]:
         """POST /api/macro/save {id, name, repeat, events} — store write
         ONLY (the device learns about it at the next Apply)."""
+        guard = self._target_write_error()
+        if guard:
+            return {"ok": False, "message": guard}
         ctx = self._macro_context()
         if ctx is None:
             return {"ok": False, "message": "No GMMK Pro detected in /sys/class/hidraw."}
@@ -1466,6 +1688,9 @@ class OpenGloriousCoreWebController:
         """POST /api/macro/delete {id} — removing a macro ALSO clears every
         cell that assigns it (plan: no dangling references, cells revert to
         their stored key on the next Apply). Store-only."""
+        guard = self._target_write_error()
+        if guard:
+            return {"ok": False, "message": guard}
         ctx = self._macro_context()
         if ctx is None:
             return {"ok": False, "message": "No GMMK Pro detected in /sys/class/hidraw."}
@@ -1512,6 +1737,9 @@ class OpenGloriousCoreWebController:
         stored key code STAYS (unassigning reverts the cell through the
         existing default-table display logic); only the WIRE bytes change at
         Apply (type 0x05, code = MacroID). Store-only."""
+        guard = self._target_write_error()
+        if guard:
+            return {"ok": False, "message": guard}
         ctx = self._macro_context()
         if ctx is None:
             return {"ok": False, "message": "No GMMK Pro detected in /sys/class/hidraw."}
@@ -1557,6 +1785,9 @@ class OpenGloriousCoreWebController:
         """POST /api/macro/unassign-slots-of {id} — clear EVERY cell that
         assigns this macro (the companion the UI calls before a delete;
         /api/macro/delete also does it inline). Store-only."""
+        guard = self._target_write_error()
+        if guard:
+            return {"ok": False, "message": guard}
         ctx = self._macro_context()
         if ctx is None:
             return {"ok": False, "message": "No GMMK Pro detected in /sys/class/hidraw."}
@@ -1627,6 +1858,9 @@ class OpenGloriousCoreWebController:
         optional profile/layer) or a FULL store document (``devices``; this
         device's entry, or its only entry, is taken).
         """
+        guard = self._target_write_error()
+        if guard:
+            return {"ok": False, "message": guard}
         if not isinstance(payload, dict):
             return {"ok": False, "message": "Import payload must be a JSON object."}
         serial = self._device_serial()
@@ -1753,11 +1987,46 @@ class OpenGloriousCoreWebController:
             "settings": dict(block.get("settings", {})),
         }
 
+    def split_macro_delays(self, payload: Any) -> dict[str, Any]:
+        """POST /api/macro/split {events} — pure expansion, no store/device IO.
+
+        Explicit operator action: converts waits > 32767 ms into firmware-safe
+        <=30000 ms redundant-keyup steps plus a 1 ms trailing terminator.
+        """
+        events = payload.get("events") if isinstance(payload, dict) else None
+        if not isinstance(events, list):
+            return {"ok": False, "message": "events must be a list of steps."}
+        for index, event in enumerate(events):
+            error = self._macro_event_error(event, f"macro step {index}")
+            if error and "delay" not in error:
+                return {"ok": False, "message": error}
+        try:
+            expanded = split_long_macro_delays(events)
+            for index, event in enumerate(expanded):
+                error = self._macro_event_error(event, f"expanded step {index}")
+                if error:
+                    return {"ok": False, "message": error}
+        except (BackendError, KeyError, TypeError, ValueError) as exc:
+            return {"ok": False, "message": f"Split rejected: {exc}"}
+        return {
+            "ok": True,
+            "events": expanded,
+            "message": (
+                f"Expanded {len(events)} step(s) into {len(expanded)} "
+                "firmware-safe step(s) (delays <= 32767 ms) — review, then Save."
+            ),
+        }
+
     def run_action(self, action: str, value: Any = None) -> dict[str, Any]:
         bind_write_banner: str | None = None
         try:
+            if action == "select-device":
+                return self.select_device(value)
             if action == "refresh":
                 return self.get_state()
+            guard = self._target_write_error()
+            if guard:
+                return {"ok": False, "message": guard}
             if action == MATRIX_SELF_TEST_ACTION:
                 # G10: opt-in read-only scan; never fired on page load.
                 return self.matrix_self_test()
@@ -1859,13 +2128,27 @@ class OpenGloriousCoreWebController:
                 # 13:07 NO CHANGE). One lock: bind+write are atomic.
                 # G19B: the macro stage (0x04/0x05 + re-assert, plan order)
                 # rides the same lock right after the matrix write.
+                # G20 FIX: the GET mirror echoes the PHYSICAL key code (0x45
+                # F12) at macro-assigned slots, while cmd 0x03 carries
+                # code=MacroID (0x00) + type 0x05. Strict compare against
+                # wire_bytes alone always false-errors ("mirror 0x45, payload
+                # 0x00"), aborting BEFORE _macro_stage ever runs — so GUI
+                # macro assignment to F12 never reached the board. Accept
+                # either mirror representation (still strict on all other
+                # slots) and let the macro stage proceed.
+                # Either representation is accepted (still strict on all
+                # other slots); pass the kwarg ONLY for macro writes so
+                # backend mocks/other callers keep their exact signature.
+                verify_kwargs = (
+                    {"verify_codes": (raw_bytes, wire_bytes)} if macro_slots else {}
+                )
                 message = self._backend_io(
                     self._bind_first_matrix_write,
                     "apply-keymap",
                     profile,
                     layer,
                     lambda: self.backend.set_keymap_codes(
-                        profile, layer, wire_bytes, effective_types
+                        profile, layer, wire_bytes, effective_types, **verify_kwargs
                     ),
                     self._macro_stage,
                 )
@@ -1962,7 +2245,14 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self) -> None:
-        if self.path not in ("/api/action", "/api/verify-remap", "/api/keyevent", "/api/import") \
+        if self.path not in (
+            "/api/action",
+            "/api/verify-remap",
+            "/api/keyevent",
+            "/api/import",
+            "/api/device/select",
+            "/api/macro/split",
+        ) \
                 and self.path not in SETTINGS_POST_ROUTES \
                 and self.path not in MACRO_POST_ROUTES:
             self.send_error(HTTPStatus.NOT_FOUND, "Unknown endpoint")
@@ -1977,6 +2267,15 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
             return
         if not isinstance(payload, dict):
             payload = {}
+
+        if self.path == "/api/device/select":
+            result = self.controller.select_device(payload)
+            self._send_json(result, status=HTTPStatus.OK if result.get("ok", False) else HTTPStatus.BAD_REQUEST)
+            return
+        if self.path == "/api/macro/split":
+            result = self.controller.split_macro_delays(payload)
+            self._send_json(result, status=HTTPStatus.OK if result.get("ok", False) else HTTPStatus.BAD_REQUEST)
+            return
 
         if self.path == "/api/verify-remap":
             # G12: arm the matcher for a just-written slot (60 s auto-revert).

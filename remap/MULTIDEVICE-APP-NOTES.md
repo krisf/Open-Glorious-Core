@@ -1,0 +1,120 @@
+# G20 — Multi-device + protocol fixes applied to open-glorious-core
+
+All findings from the two-identical-GMMK-Pro-WB session (2026-12-28) applied to
+the desktop app (`src/open_glorious_core/`) and pinned by 694 passing tests
+(including 8 new device-free multi-device tests in `tests/test_multidevice.py`).
+
+## 1. Multi-device isolation (stable USB port identity)
+- `device.py`: `_has_config_signature()` accepts bare or `/dev/hidrawN` names;
+  `enumerate_boards()` normalizes `config` to a bare hidraw name.
+- `app.py` `_group_devices()`: adds `device_id`, `config_hidraw`, `selected`,
+  and deduplicated `interfaces`. Two boards with identical name/VID/PID differ
+  only by `physical_id` (`5-1.2` vs `5-1.3.3`).
+- `backend.py`: `StockGmmkProBackend(..., device_id=...)` and
+  `create_targeted_backend(hidraw, device_id)` bind a backend to ONE explicit
+  config hidraw — never auto-detect.
+- `app.py` `select_device()` (`POST /api/device/select`): with >1 board,
+  startup does NOT auto-select (no lexical `hidraw11 < hidraw7` gamble); the
+  UI requires an explicit card click. Selection switches the backend, loads
+  THAT board's local store record (preserving the board's active profile/layer),
+  and clears any armed verify timer from the previous board.
+- `_assert_target_consistent()` guards EVERY backend IO call: refuses writes
+  if the selected board is unplugged or its hidraw node was renumbered.
+- `store.py` / `app.py`: store records are keyed by `device_id` under
+  `devices.<physical_id>`, so macros, lighting and settings never leak between
+  identical boards.
+- UI (`index.html`, `app.js`, `styles.css`): device cards show USB port id and
+  Selected state, are clickable, and call `/api/device/select`; active board
+  drives all panels.
+
+## 2. 15-bit macro delay cap + explicit splitter
+- `backend.py` `MACRO_DELAY_MAX = 0x7FFF` (32767 ms), replacing 0xFFFF: byte 0
+  bit 7 is the keydown flag, so wire delays are 15-bit; 0xFFFF is the
+  Repeat-While-Holding sentinel. `build_macro_events_bytes()` rejects >32767.
+  `store.py` validation, `app.js` inputs (all 11 literals), `index.html`
+  (`max="32767"`), and JS/Python test pins updated.
+- `backend.py` `split_long_macro_delays()` + `POST /api/macro/split`
+  (`controller.split_macro_delays`): explicit expansion of any wait >32767 ms
+  into `<=30000 ms` steps using redundant keyups of the SAME real key, plus a
+  1 ms trailing terminator (Toggle loop ignores the last event's delay).
+  Never called implicitly on save. UI adds a "Split long delays" button.
+- Device-proven 2-minute Space loop:
+  `20 + 30000*3 + 29980 + 1` → `80142c75302c75302c75302c751c2c00012c`,
+  measured 120.018 s cadence, clean 21 ms down/up, no stuck Space.
+
+## 3. Vendor CORE 2.1.23 / wheelguard frame spacing
+- `app.py` `_macro_stage()`: order `0x04`+`0x05` → `0x03` → `0x09` → lighting
+  → double commit (`[0x01, 0x01]`), with `MACRO_FRAME_PAUSE = 0.15 s` between
+  key frames and `MACRO_COMMIT_PAUSE = 0.55 s` between commits (module
+  constants, zeroed in device-free tests). Matches CORE/wheelguard
+  `DELAY_KEYS` / `DELAY_LONG`.
+- 256-byte feature-report wire length only (`320F:5092`); 264/248/32 fail
+  with Broken pipe on hardware.
+
+## 4. GUI macro-assign write fix (G20 FIX, 2026-12-28)
+- **Symptom:** GUI saved M1 (Toggle Space, repeat=2) and assigned it to F12
+  (slot 12) in the store, but F12 never played the macro. The live app log
+  showed `apply-keymap: bind (3,1)` with NO macro stage: the matrix write
+  aborted before `_macro_stage` ran.
+- **Root cause:** `_write_keymap_matrix()` compared the GET mirror against
+  `wire_bytes`, which carries `code=MacroID (0x00)` + type `0x05` at assigned
+  slots. The WB GET mirror is a static boot snapshot echoing the PHYSICAL
+  key (`0x45` F12, type `0x01`), so verification always false-errored:
+  `first difference at slot 12: mirror 0x45, payload 0x00`.
+- **Fix:** `set_keymap_codes()` / `_write_keymap_matrix()` accept optional
+  `verify_codes` (bytes or tuple of acceptable mirrors; default unchanged).
+  `apply-keymap` passes `(raw_bytes, wire_bytes)` when `macro_slots` is
+  non-empty — still strict on every other slot — so the matrix write
+  succeeds and `_macro_stage` sends `0x04` + `0x05` + double commit.
+- **Regression test:** `test_gui_macro_assign_write_passes_static_mirror_verification`
+  in `tests/test_multidevice.py` (static mirror with physical 0x45 at slot 12;
+  asserts cmd order `[0x01,0x03,0x04,0x05,0x01,0x01]`, Toggle `00 00`,
+  type 0x05, code 0x00). Suite: **695 passed**.
+
+## Verification
+- `PYTHONPATH=src:.deps /usr/bin/python3 -m pytest tests/ -q` → **695 passed**
+  (686 before G20; +9 new tests).
+- `node --check src/open_glorious_core/static/app.js` → OK.
+- Live read-only controller smoke with both boards plugged in: ambiguity gate
+  fires (`ok: False`, "2 GMMK boards detected; select one by USB port"), then
+  `/api/device/select` binds `5-1.2 → hidraw7` and `5-1.3.3 → hidraw11`.
+- Real-browser UI pass: two device cards with USB port labels, click selects
+  `5-1.2`, macro delay inputs capped at `32767`, "Split long delays" wired.
+- `~/.local/share/open-glorious-core/store.json` SHA unchanged across all
+  verification: `83f32d52c2a28844…`.
+- Research evidence: `remap/GITHUB-MACRO-RESEARCH.md`; working isolated
+  programmer: `remap/program_second_gmmk.py`; proof capture:
+  `remap/second-board-programmed/valid15bit-capture.jsonl`.
+
+## 5. Resident onboard-flash proof (2026-12-28, no software writes during capture)
+- `--flash-resident --yes` wrote the 2-minute Toggle Space macro to `5-1.2`
+  profile 3/1 (`resident-20261228T145903Z-38da3b06.json`).
+- F12 tap capture `~/.hermes/cache/scratch/f12-resident-verify.jsonl` showed
+  clean Space down/up at `+15.872/+15.893 s` and 30.001 s timer ticks at
+  `+45.895/+75.896/+105.898 s`.
+- Uninterrupted 145 s capture with NO F12 press and NO app writes
+  (`~/.hermes/cache/scratch/f12-two-fire-proof.jsonl`): Space down/up at
+  `+0.012/+0.034 s` and `+120.036/+120.058 s` → **120.024 s interval**,
+  22 ms clean press, 30 s ticks at `+30.036/+60.039/+90.041/+120.024`.
+- Confirms onboard flash loop runs from the keyboard alone (any PC, no software).
+
+## 6. G21 (2026-12-29) — cmd 0x04 selector off-by-one + all-profile resident flash
+- **Symptom:** the onboard macro played in the session it was flashed, then was
+  gone on the work PC ("macro is disappearing").
+- **Selector bug:** `_build_macro_type_table_report()` sent `[2]=profile+1,
+  [3]=layer+1` on an ALREADY 1-based API — profile 3 / layer 1 went out as
+  `4 / 2` (out-of-range profile selector). Vendor `SendMacroType2Device` sets
+  `[2]=iProfile+1, [3]=iLayerIndex+1` with 0-based internal indexes, i.e. the
+  SAME wire values as cmd 0x03/0x09/0x01. Fixed: selector bytes now equal the
+  1-based profile/layer passed (tests updated: `test_type_table_report_pinned...`,
+  `test_macro_type_table_wire_is_256`, `test_macros.py` header note).
+- **`--flash-resident --all-profiles`:** writes the identical config (2-min
+  Toggle macro + nav map + lighting off) to profiles 1, 2 and 3 and re-asserts
+  the active profile/layer in the last block, so a profile switch on another
+  PC (FN+CTRL+Up/Down) can no longer look like "the macro disappeared".
+  Each block is byte-identical to the proven single-profile sequence.
+- Re-flashed `5-1.2` 2026-12-29 13:19Z:
+  `remap/second-board-programmed/resident-20261229T131913Z-38da3b06.json`
+  (`profiles_written: [1, 2, 3]`).
+- Suite after G21: **695 passed** (`PYTHONPATH=src:.deps /usr/bin/python3 -m
+  pytest tests/ -q`).

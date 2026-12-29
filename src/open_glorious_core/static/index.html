@@ -417,13 +417,15 @@
                                         <option value="0">Up</option>
                                     </select>
                                     <label class="macro-add-delay"><span>Delay ms</span>
-                                        <input id="macro-step-delay" type="number" min="1" max="65535" step="1"
+                                        <input id="macro-step-delay" type="number" min="1" max="32767" step="1"
                                             value="50" aria-label="New step delay in milliseconds">
                                     </label>
                                     <button id="macro-step-add" class="button button-secondary" type="button">Add
                                         step</button>
                                 </div>
                                 <div class="macro-editor-commit">
+                                    <button id="macro-split-delays" class="button button-secondary" type="button"
+                                        title="Expand waits over 32767 ms into firmware-safe steps">Split long delays</button>
                                     <button id="macro-save" class="button" type="button">Save macro</button>
                                     <span id="macro-status" class="macro-status" role="status"></span>
                                 </div>

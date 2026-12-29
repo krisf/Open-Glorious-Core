@@ -18,7 +18,7 @@ Two halves:
    rules (G14/G18 drawer opacity lessons).
 
 Plan pins honoured here: MacroID 0..9 render M1..M10; 82-step cap
-(248 bytes // 3); delay is an integer 1..65535 and 0 is REJECTED upstream —
+(248 bytes // 3); delay is an integer 1..32767 and 0 is REJECTED upstream —
 clampStepDelay only ever serves measured values (recorded gaps) and the
 save-payload last-mile guard; e.repeat is dropped; modifiers are ignored
 while recording (browser intercepts chords — the UI says so); the store is
@@ -193,8 +193,8 @@ def test_macro_use_label(count: int, expected: str) -> None:
         ("0", 1),
         ("-5", 1),
         ("1", 1),
-        ("65535", 65535),
-        ("65536", 65535),  # vendor upper clamp (plan)
+        ("32767", 32767),
+        ("65536", 32767),  # vendor upper clamp (plan)
         ("12.7", 13),  # measured floats round
         ("12.4", 12),
         ('"300"', 300),
@@ -212,7 +212,7 @@ def test_clamp_step_delay(value: str, expected: int) -> None:
     [
         ("1000", "1123.7", 124),  # measured gap -> rounded ms
         ("1000", "700", 1),  # timestamp weirdness -> floor, never 0
-        ("0", "70000", 65535),  # absurd gap -> vendor clamp
+        ("0", "70000", 32767),  # absurd gap -> vendor clamp
     ],
 )
 def test_record_step_delta(prev: str, now: str, expected: int) -> None:
@@ -333,7 +333,7 @@ def test_save_payload_shape_exact_keys_and_coercion() -> None:
 
 def test_save_payload_wire_guard_bounds_and_cap() -> None:
     steps = [{"down": i % 2 == 0, "code": 9, "delay": 0} for i in range(81)]
-    # 83 steps in: index 81 carries the absurd 70000 (must clamp to 65535
+    # 83 steps in: index 81 carries the absurd 70000 (must clamp to 32767
     # INSIDE the kept window); the 83rd must be dropped by the 82-cap.
     steps += [
         {"down": True, "code": 9, "delay": 70000},
@@ -346,7 +346,7 @@ def test_save_payload_wire_guard_bounds_and_cap() -> None:
     assert payload["name"] == ""  # null name -> empty string (store trims)
     assert payload["repeat"] == 2
     assert payload["events"][0]["delay"] == 1  # measured/absurd floors clamp
-    assert payload["events"][81]["delay"] == 65535  # vendor upper clamp
+    assert payload["events"][81]["delay"] == 32767  # vendor upper clamp
 
 
 def test_save_payload_degenerate_inputs() -> None:

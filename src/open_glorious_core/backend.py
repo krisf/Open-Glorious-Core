@@ -81,7 +81,16 @@ MACRO_PAYLOAD_BYTES = 248  # 264 - 8 - 8 tail margin of the vendor buffer
 MACRO_EVENT_BYTES = 3
 MACRO_MAX_EVENTS = MACRO_PAYLOAD_BYTES // MACRO_EVENT_BYTES  # 82
 MACRO_KEYDOWN_FLAG = 0x80
-MACRO_DELAY_MAX = 0xFFFF
+# WB5092 FIRMWARE CEILING (device-proven 2026-12-28): delays are 15-bit,
+# 1..32767 ms (0x7FFF), because bit 7 of the first event byte is the keydown
+# flag. Values >= 32768 corrupt the macro timer (60000+59980 produced 54 s /
+# 27 s and left Space stuck down; 65535 = 0xFFFF collides with the
+# Repeat-While-Holding sentinel). CORE 2.1.23 reverse-engineering agrees:
+# wheelguard/hw/gmmk.py and OpenMouse-Project/keyboard-protocol both cap at
+# 0x7FFF. Split longer waits with split_long_macro_delays() (research:
+# remap/GITHUB-MACRO-RESEARCH.md).
+MACRO_DELAY_MAX = 0x7FFF
+MACRO_DELAY_SPLIT_CHUNK = 30000
 MACRO_ID_MAX = 9  # MacroIDs 0..9 shown M1..M10 (product cap, not hardware)
 MACRO_TYPE_TABLE_BYTES_PER_SLOT = 2
 # arrMacroType repeat map (vendor literals, pinned by tests):
@@ -170,9 +179,12 @@ def build_macro_events_bytes(events: list[dict]) -> bytes:
     negative deltas to 1)"): THIS WRITER REJECTS delay < 1 instead of
     silently clamping — the operator's authored timing must never be
     rewritten behind their back (the API/store boundary rejects 0 too; the
-    test suite states "rejected" explicitly). delay > 65535 cannot encode
-    into the 16-bit big-endian field, and > 82 events cannot fit the
-    248-byte payload — both raise BackendError.
+    test suite states "rejected" explicitly). Delays > 0x7FFF (32767 ms)
+    are also REJECTED: bit 7 of byte 0 is the keydown flag, so the firmware
+    delay field is 15-bit; 0xFFFF additionally collides with the
+    Repeat-While-Holding sentinel. Use split_long_macro_delays() explicitly
+    to break a long wait into safe <=30000 ms steps. More than 82 events
+    cannot fit the 248-byte payload — that raises BackendError too.
 
     Events are dicts {"down": bool, "code": int, "delay": int}; the trailing
     ZERO padding (the end marker) is the report builder's job.
@@ -197,9 +209,9 @@ def build_macro_events_bytes(events: list[dict]) -> bytes:
             or not 1 <= delay <= MACRO_DELAY_MAX
         ):
             raise BackendError(
-                f"macro event {index}: delay must be an int 1..{MACRO_DELAY_MAX} ms — "
-                f"zero/negative delays are REJECTED by this writer (the vendor "
-                f"clamps them to 1), got {delay!r}."
+                f"macro event {index}: delay must be an int 1..{MACRO_DELAY_MAX} ms "
+                f"(15-bit firmware cap; split longer waits across multiple events "
+                f"— 0xFFFF is the Repeat-While-Holding sentinel), got {delay!r}."
             )
         if (
             not isinstance(code, int) or isinstance(code, bool)
@@ -213,6 +225,47 @@ def build_macro_events_bytes(events: list[dict]) -> bytes:
         stream.append(delay & 0xFF)
         stream.append(code & 0xFF)
     return bytes(stream)
+
+
+def split_long_macro_delays(events: list[dict]) -> list[dict]:
+    """Explicitly expand any delay > 0x7FFF into firmware-safe <=30000 ms steps.
+
+    NEVER called implicitly on save: authored timing must not be silently
+    rewritten. The UI's "Split long delays" action calls this and shows the
+    expanded steps before saving. Intermediate steps are redundant keyups of
+    the SAME real key (not code 0x00, which risks terminating playback);
+    device-proven on WB5092 for a 120000 ms Space loop:
+    ``20 + 30000*3 + 29980 + 1`` -> exact 120.018 s cadence.
+    Toggle-loop playback ignores the LAST event's delay, so an expanded
+    stream ends with a 1 ms terminator when any split occurred.
+    """
+    out: list[dict] = []
+    split = False
+    for event in events:
+        delay = event["delay"]
+        code = event["code"]
+        if not isinstance(delay, int) or isinstance(delay, bool) or delay < 1:
+            raise BackendError(f"invalid macro delay {delay!r}; expected int >= 1")
+        if delay <= MACRO_DELAY_MAX:
+            out.append(dict(event))
+            continue
+        split = True
+        remaining = delay
+        while remaining > MACRO_DELAY_MAX:
+            chunk = min(MACRO_DELAY_SPLIT_CHUNK, remaining - 1)
+            # Leave at least 1 ms for the final event carrying this step's down.
+            if chunk < 1:
+                break
+            out.append({"down": False, "code": code, "delay": chunk})
+            remaining -= chunk
+        out.append({"down": event["down"], "code": code, "delay": remaining})
+    if split:
+        out.append({"down": False, "code": events[-1]["code"], "delay": 1})
+    if len(out) > MACRO_MAX_EVENTS:
+        raise BackendError(
+            f"splitting long delays needs {len(out)} events; cap is {MACRO_MAX_EVENTS}."
+        )
+    return out
 
 
 def build_macro_type_table_bytes(assignments: dict[int, int]) -> bytes:
@@ -553,10 +606,20 @@ class StockGmmkProBackend(BaseBackend):
         "white": (255, 255, 255),
     }
 
-    def __init__(self, hidraw: Path | None | _AutoDetect = _AUTO_DETECT) -> None:
+    def __init__(
+        self,
+        hidraw: Path | None | _AutoDetect = _AUTO_DETECT,
+        *,
+        device_id: str | None = None,
+    ) -> None:
         self.hidraw: Path | None = (
             self._detect_stock_interface() if isinstance(hidraw, _AutoDetect) else hidraw
         )
+        # Stable USB port identity of the target board (e.g. "5-1.3.3").
+        # None on legacy/auto-detected use; the controller sets it when a
+        # specific board is selected so store writes and device IO cannot
+        # drift onto a second identical keyboard.
+        self.device_id: str | None = device_id
         self.state = KeyboardState(brightness=100, effect=7, speed=50, red=255, green=255, blue=255)
         self.color_name = "white"
         self.color_rgb = (255, 255, 255)
@@ -967,6 +1030,7 @@ class StockGmmkProBackend(BaseBackend):
         layer: int,
         codes: bytes | bytearray | list[int],
         types: bytes | bytearray | list[int] | None = None,
+        verify_codes: bytes | tuple[bytes, ...] | None = None,
     ) -> str:
         """Write the FULL 120-slot key matrix with cmd 0x03 (KeyMatrix).
 
@@ -995,7 +1059,9 @@ class StockGmmkProBackend(BaseBackend):
         # Shadow-tolerant active-slot guard + device presence (G8): a blank
         # mirror never populates on the live WB board — send, don't refuse.
         self._read_config_mirror_shadow_tolerant(profile, layer)
-        shadow = self._write_keymap_matrix(codes_bytes, types_bytes, profile, layer)
+        shadow = self._write_keymap_matrix(
+            codes_bytes, types_bytes, profile, layer, verify_codes=verify_codes
+        )
         if shadow:
             return self._shadow_write_message(
                 f"the full {KEYMAP_SLOTS}-slot key matrix", profile, layer
@@ -1091,17 +1157,21 @@ class StockGmmkProBackend(BaseBackend):
         """cmd 0x04 macro type table: [2]/[3] selectors, then 2 BE bytes per
         slot at [8..247] (slot i at [8 + i*2]) from build_macro_type_table_bytes.
 
-        Selector PINS (plan): ``[2] = profile + 1``, ``[3] = layer + 1`` —
-        profile 2 / layer 3 lands 3 / 4 on the wire (the vendor macro-table
-        send indexes the config array 0-based; unlike cmd 0x03, whose 1-based
-        selectors go out unchanged, this buffer carries index+1).
+        Selector rule (G21 fix): the vendor ``SendMacroType2Device`` writes
+        ``[2] = iProfile + 1, [3] = iLayerIndex + 1`` with 0-based internal
+        indexes — i.e. the SAME 1-based wire values as cmd 0x03/0x09/0x01.
+        This API is 1-based (see the selector note above ``read_keymap``), so
+        the wire bytes equal the values passed: profile 2 / layer 3 lands
+        2 / 3. The earlier ``+ 1`` on already-1-based inputs was an
+        off-by-one (profile 3/layer 1 went out as 4/2 — an out-of-range
+        profile selector) and is what G21 removed.
         """
         table = build_macro_type_table_bytes(assignments)
         report = bytearray(MACRO_REPORT_LENGTH)  # 264-byte standalone buffer
         report[0] = self.REPORT_ID
         report[1] = CMD_MACRO_TYPE_TABLE
-        report[2] = self._selector(profile, "profile") + 1
-        report[3] = self._selector(layer, "layer") + 1
+        report[2] = self._selector(profile, "profile")
+        report[3] = self._selector(layer, "layer")
         report[
             MACRO_REPORT_PAYLOAD_OFFSET : MACRO_REPORT_PAYLOAD_OFFSET + len(table)
         ] = table
@@ -1331,8 +1401,21 @@ class StockGmmkProBackend(BaseBackend):
             raise BackendError(f"{name.capitalize()} must be 1-3, got {value!r}.")
         return number
 
-    def _write_keymap_matrix(self, codes: bytes, types: bytes, profile: int, layer: int) -> bool:
+    def _write_keymap_matrix(
+        self,
+        codes: bytes,
+        types: bytes,
+        profile: int,
+        layer: int,
+        verify_codes: bytes | tuple[bytes, ...] | None = None,
+    ) -> bool:
         """Send the matrix once, then attempt ONE read-back of the mirror.
+
+        ``verify_codes`` may name the acceptable read-back byte strings when
+        the WIRE codes differ from the physical key codes (G19B macro overlay:
+        wire carries code=MacroID at assigned slots, while the GET mirror can
+        echo either the physical key or the MacroID). Defaults to ``codes``
+        alone, preserving the strict byte-compare for every other caller.
 
         Returns True for the SHADOW case, in both of its observed shapes
         (remap/PROTOCOL_DECODE.md G6 verdict + G8_SHADOW_PLAN.md live probe):
@@ -1352,16 +1435,20 @@ class StockGmmkProBackend(BaseBackend):
         if self._parse_profile_layer_response(verified) is None:
             return True  # fully blank mirror: shadow-only device, cannot verify
         actual = self._codes_table(verified)
-        if actual == bytes(codes):
+        candidates = (codes,) if verify_codes is None else verify_codes
+        if isinstance(candidates, (bytes, bytearray)):
+            candidates = (bytes(candidates),)
+        expected = bytes(candidates[0])
+        if any(actual == bytes(candidate) for candidate in candidates):
             return False
         if actual == KEYMAP_BLANK_TABLE:
             return True
-        diffs = [slot for slot in range(KEYMAP_SLOTS) if actual[slot] != codes[slot]]
+        diffs = [slot for slot in range(KEYMAP_SLOTS) if actual[slot] != expected[slot]]
         first = diffs[0]
         raise BackendError(
             "Keymap write verification FAILED: read-back does not match the payload "
             f"(first difference at slot {first}: mirror 0x{actual[first]:02X}, "
-            f"payload 0x{codes[first]:02X}; {len(diffs)} of {KEYMAP_SLOTS} slots differ). "
+            f"payload 0x{expected[first]:02X}; {len(diffs)} of {KEYMAP_SLOTS} slots differ). "
             "The write is UNCONFIRMED and the device state is unknown — re-read the "
             "keymap before attempting anything else."
         )
@@ -1573,3 +1660,12 @@ def create_backend() -> BaseBackend:
     if stock.is_available():
         return stock
     return QmkHidBackend()
+
+
+def create_targeted_backend(hidraw: str | Path, device_id: str) -> StockGmmkProBackend:
+    """Bind a backend to ONE explicit board config hidraw (multi-device gate).
+
+    Never auto-detects: with two identical GMMK boards the caller must name
+    the exact physical_id and its config hidraw node from enumeration.
+    """
+    return StockGmmkProBackend(hidraw=Path(hidraw), device_id=device_id)
