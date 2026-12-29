@@ -73,6 +73,17 @@ If `~/.local/bin` is not in your `PATH`, run:
 ~/.local/bin/open-glorious-core
 ```
 
+**Interpreter stability / drift guard:** `scripts/install.sh` builds the venv
+with the OS Python (`/usr/bin/python3`; override with `OGOC_PYTHON` only
+deliberately) — never `python3` from `PATH`, which can point at a replaceable
+managed toolchain and leave `venv/bin/python3` a dead symlink. The desktop
+entry executes the installed console script directly
+(`~/.local/share/open-glorious-core/venv/bin/open-glorious-core`), with no
+shell wrapper, `PYTHONPATH`, or repo-source dependency. After installing or
+changing Python, run `./scripts/check-launcher.sh` to assert the OS-backed
+interpreter, console shebang, desktop `Exec=`, installed version and protocol
+constants (`Toggle = 0xFFFF`, `delay max = 0x7FFF`).
+
 ### Arch / pacman / AUR
 
 Arch is the main distribution target for this project. The repo includes:

@@ -16,9 +16,17 @@ PROJECT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 printf 'Installing %s into %s\n' "$APP_NAME" "$INSTALL_ROOT"
 mkdir -p "$INSTALL_ROOT" "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
 
-python3 -m venv "$VENV_DIR"
-"$VENV_DIR/bin/python" -m pip install --upgrade pip setuptools wheel
-"$VENV_DIR/bin/python" -m pip install "$PROJECT_DIR"
+# Pin the interpreter to the OS Python, NOT `python3` from PATH: PATH may
+# point at a Hermes-managed toolchain (~/.hermes/tools/python-3.14.*) that gets
+# replaced on upgrades, breaking venv/bin/python3 symlinks and the desktop
+# launcher. Override with OGOC_PYTHON only for deliberate interpreter changes.
+PYTHON_BIN="${OGOC_PYTHON:-/usr/bin/python3}"
+if [ ! -x "$PYTHON_BIN" ]; then
+  printf 'Error: interpreter %s not executable\n' "$PYTHON_BIN" >&2
+  exit 1
+fi
+"$PYTHON_BIN" -m venv "$VENV_DIR"
+"$VENV_DIR/bin/python" -m pip install --disable-pip-version-check "$PROJECT_DIR"
 
 ln -sfn "$APP_EXEC" "$BIN_DIR/open-glorious-core"
 install -m 0644 "$PROJECT_DIR/src/open_glorious_core/static/assets/glorious-logomark.svg" "$ICON_DIR/$ICON_NAME.svg"
