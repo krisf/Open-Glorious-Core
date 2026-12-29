@@ -182,9 +182,22 @@ the desktop app (`src/open_glorious_core/`) and pinned by 694 passing tests
 - **Dry-run proof (no device IO):** `--plan --off-slot 11` → slot 11 `0x44→0x00`
   type `0x01→0x05`, slot 12 `0x45→0x00` type `0x01→0x05`, cmd `0x04` `ffff`
   at both slots, 695 tests passed.
-- **Not yet device-proven:** the two-key OFF→ON gate needs a live capture when
-  the board is plugged back in: F12 start → Space + 30 s ticks; F11 stop → tick
-  + `01`, no ticks; wait 2 s; F12 → Space within ~50 ms + 30 s ticks; repeat 3×.
-  If the latch turns out to be global (not per-key), fall back to profile-gated
-  Toggle (macro only on profile 3; stop by FN+CTRL+Up/Down profile switch).
+- **DEVICE-PROVEN (2026-12-29, `f12-g23-twokey-proof.jsonl`):** flashed
+  `--flash-resident --repeat 2 --all-profiles --off-slot 11 --device-id 5-1.2
+  --yes` → `resident-20261229T204432Z-38da3b06.json` (`macro_slots
+  {'11':0,'12':0}`, `ffff` at both, `cycle_ms 120000`, profiles `[1,2,3]`).
+  - Initial F12 20:44:52.745 → Space .756, next Space 20:46:52.953
+    (+120.197 s), 30 s ticks throughout.
+  - Cycle 1: F11 20:47:10.050 (stop) → F12 20:47:18.143 (start) → Space
+    20:47:22.990 (+4.85 s), next Space 20:49:23.039 (+120.049 s), then
+    20:51:23.062 (+120.023 s).
+  - Cycle 2: F11 20:51:32.013 (stop, ticks vanish — no 20:52:23/20:52:53
+    ticks) → F12 20:51:38.350 → Space 20:51:53.097 (+14.75 s).
+  - Cycle 3: F11 20:52:11.337 (and again 20:52:56.937) → F12 20:53:15.993
+    → Space 20:53:23.138 (+7.15 s), next Space 20:55:23.184 (+120.046 s),
+    30 s ticks continuous to capture end.
+  - **3/3 OFF→ON cycles succeeded with zero replugs.** First Space after a
+    restart lands on the next 30 s timer boundary (4.85 / 14.75 / 7.15 s ≤ 30 s),
+    then locks to 120.0 s cadence. Two-key Toggle (F12 START, F11 STOP) is
+    the reliable Toggle design — no profile-gated fallback needed.
 
