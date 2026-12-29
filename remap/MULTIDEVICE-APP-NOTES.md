@@ -148,4 +148,9 @@ the desktop app (`src/open_glorious_core/`) and pinned by 694 passing tests
   (`~/.hermes/cache/scratch/f12-final-verify.jsonl`).
 - First press after a flash did not fire a Space (tick+commit only); the
   second press started the loop immediately — same shape seen 2026-12-28.
+- **Replug gate PASSED (2026-12-29):** unplug/replug (watcher re-resolved the
+  node at 14:23:07Z) then ONE F12 press → Space 14:23:08.947, then
+  14:25:09.059 (+120.112 s) and 14:27:09.082 (+120.024 s), 30 s ticks
+  throughout (`~/.hermes/cache/scratch/f12-final-verify.jsonl`). The onboard
+  Toggle loop survives a power cycle — "works on another PC" device-proven.
 - Suite after G22: **695 passed**.
