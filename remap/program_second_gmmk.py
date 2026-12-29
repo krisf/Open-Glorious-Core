@@ -97,16 +97,34 @@ def probe_space_events() -> list[dict]:
     ]
 
 
-def build_target_matrix() -> tuple[bytes, bytes]:
+def macro_slot_map(off_slot: int | None = None) -> dict[int, int]:
+    """Slots bound to MacroID 0: F12 (ON), plus optional dedicated OFF key.
+
+    G23: pressing the SAME Toggle key to stop leaves a firmware trigger latch,
+    so the next F12 press does not restart playback until power-cycled. Binding
+    the same 0xFFFF Toggle macro to a second key (e.g. slot 11 = F11) lets you
+    STOP on the OFF key and START on F12 — no same-key latch.
+    """
+    slots = {F12_SLOT: MACRO_ID}
+    if off_slot is not None:
+        if not 0 <= off_slot < 120 or off_slot == F12_SLOT or off_slot in NAV_MAP:
+            raise SystemExit(f"ABORT: invalid --off-slot {off_slot} (use a free live key, e.g. 11=F11).")
+        slots[off_slot] = MACRO_ID
+    return slots
+
+
+def build_target_matrix(off_slot: int | None = None) -> tuple[bytes, bytes]:
     codes = bytearray(be.StockGmmkProBackend.default_keymap_table())
     types = bytearray(be.StockGmmkProBackend._default_types())
     assert len(codes) == 120 and len(types) == 120
     for slot, code in NAV_MAP.items():
         assert types[slot] in (0x01, 0x02), f"slot {slot} has non-live type {types[slot]:#x}"
         codes[slot] = code
-    # Macro cell: type 0x05 (Macro), code = MacroID.
-    codes[F12_SLOT] = MACRO_ID
-    types[F12_SLOT] = 0x05
+    # Macro cells: type 0x05 (Macro), code = MacroID.
+    for slot in macro_slot_map(off_slot):
+        assert types[slot] in (0x01, 0x02, 0x05), f"slot {slot} has non-live type {types[slot]:#x}"
+        codes[slot] = MACRO_ID
+        types[slot] = 0x05
     return bytes(codes), bytes(types)
 
 
@@ -210,12 +228,13 @@ def _load_snapshot() -> dict:
     return json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
 
 
-def do_plan(repeat: int, lights_off: bool = True) -> None:
-    codes, types = build_target_matrix()
+def do_plan(repeat: int, lights_off: bool = True, off_slot: int | None = None) -> None:
+    codes, types = build_target_matrix(off_slot)
     events = two_minute_space_events()
+    slot_map = macro_slot_map(off_slot)
     planner = be.StockGmmkProBackend(hidraw=None)  # no device IO
     data_report = planner._build_macro_data_report(MACRO_ID, events)
-    type_report = planner._build_macro_type_table_report(1, 1, {F12_SLOT: repeat})
+    type_report = planner._build_macro_type_table_report(1, 1, {s: repeat for s in slot_map})
     matrix_report = planner._build_key_matrix_report(1, 1, codes, types)
     print("TARGET MATRIX DIFFS vs factory:")
     base_codes = be.StockGmmkProBackend.default_keymap_table()
@@ -232,7 +251,9 @@ def do_plan(repeat: int, lights_off: bool = True) -> None:
     print(f"  cycle = {sum(e['delay'] for e in events[:-1])} ms (2 minutes; last event delay ignored)")
     print(f"\nWIRE LENGTHS (256 for cmd 0x04/0x05 G19 rule): "
           f"matrix={len(matrix_report)}, type={len(type_report)}, data={len(data_report)}")
-    print("  cmd 0x04 slot-12 bytes:", type_report[8 + F12_SLOT * 2 : 8 + F12_SLOT * 2 + 2].hex())
+    for slot in slot_map:
+        print(f"  cmd 0x04 slot-{slot} bytes:",
+              type_report[8 + slot * 2 : 8 + slot * 2 + 2].hex())
     print("  cmd 0x05 payload:", bytes(data_report[8 : 8 + 9]).hex())
     if lights_off:
         props = bytearray(planner.REPORT_LENGTH)
@@ -257,6 +278,7 @@ def flash_wire_reports(
     lights_off: bool,
     profiles: list[int] | None = None,
     events: list[dict] | None = None,
+    off_slot: int | None = None,
 ) -> None:
     """Device-proven onboard-flash sequence (WB5092 2026-12-28).
 
@@ -273,10 +295,11 @@ def flash_wire_reports(
     Each profile block is byte-identical to the proven single-profile
     sequence; the final block re-asserts the active profile/layer.
     """
-    codes, types = build_target_matrix()
+    codes, types = build_target_matrix(off_slot)
     events = events or two_minute_space_events()
+    slot_map = macro_slot_map(off_slot)
     backend.macros = {MACRO_ID: {"name": "F12 Space 2min", "repeat": repeat, "events": events}}
-    backend.macro_slots = {F12_SLOT: MACRO_ID}
+    backend.macro_slots = slot_map
     profile_list = list(dict.fromkeys(profiles or [profile]))
 
     def send(name: str, rep: bytearray, wire_length: int = 256, pause: float = 0.15) -> None:
@@ -291,7 +314,7 @@ def flash_wire_reports(
     for idx, prof in enumerate(profile_list):
         send(
             f"macro type table p{prof}",
-            backend._build_macro_type_table_report(prof, layer, {F12_SLOT: repeat}),
+            backend._build_macro_type_table_report(prof, layer, {s: repeat for s in slot_map}),
         )
         if idx == 0:
             send("macro data", backend._build_macro_data_report(MACRO_ID, events))
@@ -326,7 +349,8 @@ def flash_wire_reports(
     backend.profile, backend.layer = profile, layer
 
 
-def do_program(repeat: int, yes: bool = False, lights_off: bool = True) -> None:
+def do_program(repeat: int, yes: bool = False, lights_off: bool = True,
+               off_slot: int | None = None) -> None:
     snap = _load_snapshot()
     old = snap["boards"]
     now = _board_state()
@@ -367,17 +391,19 @@ def do_program(repeat: int, yes: bool = False, lights_off: bool = True) -> None:
     print(f"Active profile/layer on new board: {profile}/{layer}"
           + (" (mirror blank; using 1/1)" if not active else ""))
 
-    codes, types = build_target_matrix()
+    codes, types = build_target_matrix(off_slot)
     events = two_minute_space_events()
+    slot_map = macro_slot_map(off_slot)
     macro_name = "F12 Space 2min"
     backend.macros = {MACRO_ID: {"name": macro_name, "repeat": repeat, "events": events}}
-    backend.macro_slots = {F12_SLOT: MACRO_ID}
+    backend.macro_slots = slot_map
 
     if not yes:
         print("\nDRY-RUN complete. Pass --yes to write these reports to", cfg_path)
         return
 
-    flash_wire_reports(backend, cfg_path, target_id, profile, layer, repeat, lights_off)
+    flash_wire_reports(backend, cfg_path, target_id, profile, layer, repeat, lights_off,
+                       off_slot=off_slot)
 
     # Verify original board(s) + shared store remained byte-identical.
     after = _board_state()
@@ -396,7 +422,8 @@ def do_program(repeat: int, yes: bool = False, lights_off: bool = True) -> None:
         "macro": {"id": MACRO_ID, "name": macro_name, "repeat": repeat,
                   "repeat_label": {0: "No Repeat", 1: "Repeat While Holding", 2: "Toggle"}[repeat],
                   "events": events, "cycle_ms": sum(e["delay"] for e in events[:-1])},
-        "macro_slots": {str(F12_SLOT): MACRO_ID},
+        "macro_slots": {str(s): mid for s, mid in slot_map.items()},
+        "off_slot": off_slot,
         "nav_map": {str(k): v for k, v in NAV_MAP.items()},
         "codes": list(codes),
         "types": list(types),
@@ -416,7 +443,7 @@ def do_program(repeat: int, yes: bool = False, lights_off: bool = True) -> None:
 
 def do_flash_resident(
     repeat: int, yes: bool = False, lights_off: bool = True, device_id: str | None = None,
-    all_profiles: bool = False, probe_cycle: bool = False,
+    all_profiles: bool = False, probe_cycle: bool = False, off_slot: int | None = None,
 ) -> None:
     """Flash the 2-minute F12 Toggle Space macro onto the connected board's
     OWN flash — no snapshot, no host software/store needed afterwards.
@@ -447,8 +474,10 @@ def do_flash_resident(
     active = backend._parse_profile_layer_response(probe)
     profile, layer = active if active else (1, 1)
     profiles = [1, 2, 3] if all_profiles else [profile]
+    slot_map = macro_slot_map(off_slot)
     print(f"RESIDENT TARGET: physical_id={target_id} config={cfg_path} profile/layer={profile}/{layer}")
-    print(f"F12 = M1 Toggle Space every 120000 ms; nav={NAV_MAP}; lights_off={lights_off}; profiles={profiles}")
+    print(f"F12 = M1 Toggle Space every 120000 ms; off_slot={off_slot}; "
+          f"nav={NAV_MAP}; lights_off={lights_off}; profiles={profiles}")
     if not yes:
         print("DRY-RUN complete. Pass --yes to write to onboard flash.")
         return
@@ -458,9 +487,9 @@ def do_flash_resident(
     events = probe_space_events() if probe_cycle else two_minute_space_events()
     flash_wire_reports(
         backend, cfg_path, target_id, profile, layer, repeat, lights_off,
-        profiles=profiles, events=events,
+        profiles=profiles, events=events, off_slot=off_slot,
     )
-    codes, types = build_target_matrix()
+    codes, types = build_target_matrix(off_slot)
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
     out = ARTIFACT_DIR / (
         f"resident-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-"
@@ -486,7 +515,8 @@ def do_flash_resident(
                           e["code"],
                       )
                   ).hex()},
-        "macro_slots": {str(F12_SLOT): MACRO_ID},
+        "macro_slots": {str(s): mid for s, mid in slot_map.items()},
+        "off_slot": off_slot,
         "nav_map": {str(k): v for k, v in NAV_MAP.items()},
         "codes": list(codes),
         "types": list(types),
@@ -509,6 +539,9 @@ def main() -> None:
                    help="with --flash-resident: write the same config to profiles 1, 2 and 3")
     p.add_argument("--probe", action="store_true",
                    help="with --flash-resident: 9 s probe cycle instead of the 2-minute macro")
+    p.add_argument("--off-slot", type=int, default=None,
+                   help="bind the same Toggle macro to a second key used only to STOP "
+                        "(e.g. 11=F11); avoids the same-key stop->start latch")
     p.add_argument("--repeat", type=int, choices=(0, 1, 2), default=2,
                    help="macro repeat mode: 0=No Repeat, 1=Repeat While Holding, 2=Toggle (default)")
     p.add_argument("--yes", action="store_true", help="actually send feature reports in --program")
@@ -519,11 +552,12 @@ def main() -> None:
     if args.snapshot:
         do_snapshot()
     elif args.plan:
-        do_plan(args.repeat, lights_off)
+        do_plan(args.repeat, lights_off, args.off_slot)
     elif args.program:
-        do_program(args.repeat, args.yes, lights_off)
+        do_program(args.repeat, args.yes, lights_off, args.off_slot)
     elif args.flash_resident:
-        do_flash_resident(args.repeat, args.yes, lights_off, args.device_id, args.all_profiles, args.probe)
+        do_flash_resident(args.repeat, args.yes, lights_off, args.device_id,
+                          args.all_profiles, args.probe, args.off_slot)
     else:
         p.print_help()
 

@@ -154,3 +154,37 @@ the desktop app (`src/open_glorious_core/`) and pinned by 694 passing tests
   throughout (`~/.hermes/cache/scratch/f12-final-verify.jsonl`). The onboard
   Toggle loop survives a power cycle — "works on another PC" device-proven.
 - Suite after G22: **695 passed**.
+
+## 7. G23 (2026-12-29) — stop→restart latch diagnosis + two-key Toggle (`--off-slot`)
+
+- **Problem reported:** after stopping the Toggle loop with F12, pressing F12 again
+  does not restart it; user has to unplug/replug. Board unplugged at diagnosis
+  time, so this is derived from the existing captures, not a new live probe.
+- **Capture evidence (`f12-final-verify.jsonl`):**
+  - 14:17:14.290 F12 while looping → tick + `01`, no more ticks (clean STOP).
+  - 14:17:48.628 F12 while stopped → `04 f8 80 0c` + tick + `01`, **zero 30 s
+    ticks / no Space** → press swallowed.
+  - 14:17:50.550 F12 (1.92 s later) → Space 45 ms later, loop runs at 120 s.
+  - 14:21:14.749 F12 while looping → clean STOP.
+  - 14:23:07 replug → 14:23:08.95 ONE F12 press → Space, 4 cycles at 120.02 s.
+  - Same shape 2026-12-28: 14:54:53.97 swallowed → 14:55:04.36 started.
+- **Diagnosis:** firmware Toggle trigger latch after the stop path. `04 f8` /
+  tick / `01` appear on ignored presses too, so they do not prove the toggle
+  flipped. Power-cycle clears RAM. Not a lost macro / bad `0xFFFF` word — do
+  NOT re-flash to "fix" it. No firmware flashing is permitted, so the latch
+  code itself cannot be patched.
+- **Design fix that keeps `0xFFFF` Toggle:** two-key toggle. Bind the same
+  MacroID 0 (`0xFFFF`) to F12 (slot 12, START) and a dedicated OFF key
+  (`--off-slot 11` = F11, slot 11, STOP). Never press the same key to stop and
+  start, so no same-key trigger latch. Implemented in `program_second_gmmk.py`:
+  `macro_slot_map()`, `build_target_matrix(off_slot)`, type table for all macro
+  slots, artifacts record `off_slot` and `macro_slots`.
+- **Dry-run proof (no device IO):** `--plan --off-slot 11` → slot 11 `0x44→0x00`
+  type `0x01→0x05`, slot 12 `0x45→0x00` type `0x01→0x05`, cmd `0x04` `ffff`
+  at both slots, 695 tests passed.
+- **Not yet device-proven:** the two-key OFF→ON gate needs a live capture when
+  the board is plugged back in: F12 start → Space + 30 s ticks; F11 stop → tick
+  + `01`, no ticks; wait 2 s; F12 → Space within ~50 ms + 30 s ticks; repeat 3×.
+  If the latch turns out to be global (not per-key), fall back to profile-gated
+  Toggle (macro only on profile 3; stop by FN+CTRL+Up/Down profile switch).
+
