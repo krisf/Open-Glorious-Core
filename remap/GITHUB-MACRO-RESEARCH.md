@@ -97,7 +97,10 @@ e5: up   0x2C, delay 1       -> 00 01 2C   (trailing terminator, delay ignored)
 ```
 Honored cycle = 20 + 30000×3 + 29980 = **120000 ms (2 minutes)**.
 
-Send order (Wheelguard/CORE): 0x08 polling/EP2 -> 0x04 mode (Toggle=0x0000 at slot 12) -> 0x05 macro data -> 0x03 keymap (F12 type 0x05 code 0; slots 34/54/74/94 = Del/Ins/Home/End) -> 0x07 properties + 0x02 effect + 0x06×3 erase pages (lights off) -> 0x01 commit twice with 550 ms pause. 256-byte wire reports on `/dev/hidraw11`, 150–550 ms pauses.
+Send order (Wheelguard/CORE): 0x08 polling/EP2 -> 0x04 mode at slot 12 -> 0x05 macro data -> 0x03 keymap (F12 type 0x05 code 0; slots 34/54/74/94 = Del/Ins/Home/End) -> 0x07 properties + 0x02 effect + 0x06×3 erase pages (lights off) -> 0x01 commit twice with 550 ms pause. 256-byte wire reports on `/dev/hidraw11`, 150–550 ms pauses.
+
+**CORRECTION (device-proven on the WB5092, 2026-12-29, MULTIDEVICE-APP-NOTES §7 G22):**
+wheelguard's `MACRO_MODES` mapping (`toggle: 0`) does NOT hold on this board. A 12 s probe cycle with only the 0x04 slot value varied gave: `0x0000` → played once, `0x0001` → played once, `0xFFFF` → loops until F12 is pressed again. So **Toggle = 0xFFFF**, Hold = 0x0000, No Repeat = 0x0001. (The pre-fix app sent Toggle=0x0000 and, once the G21 selector fix made the table land, the macro stopped after one cycle.)
 
 ## Safety gate before applying
 The new keyboard caused a stuck Space key on its composite HID interface (`hidraw10`) after an invalid macro; unplugging it cleared the stuck state and restored Space on the original keyboard. Before re-applying: plug in ONLY the new board, verify original board `5-1.2` mirror + `store.json` hash unchanged, send the valid 15-bit-delay macro, and capture `hidraw10` for ~4 minutes to verify a 120 s interval and clean press/release pairs.

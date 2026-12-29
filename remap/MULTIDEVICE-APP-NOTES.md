@@ -68,7 +68,8 @@ the desktop app (`src/open_glorious_core/`) and pinned by 694 passing tests
   succeeds and `_macro_stage` sends `0x04` + `0x05` + double commit.
 - **Regression test:** `test_gui_macro_assign_write_passes_static_mirror_verification`
   in `tests/test_multidevice.py` (static mirror with physical 0x45 at slot 12;
-  asserts cmd order `[0x01,0x03,0x04,0x05,0x01,0x01]`, Toggle `00 00`,
+  asserts cmd order `[0x01,0x03,0x04,0x05,0x01,0x01]`, Toggle `FF FF`
+  (device-proven 2026-12-29, G22 — was pinned `00 00` before the map fix),
   type 0x05, code 0x00). Suite: **695 passed**.
 
 ## Verification
@@ -118,3 +119,33 @@ the desktop app (`src/open_glorious_core/`) and pinned by 694 passing tests
   (`profiles_written: [1, 2, 3]`).
 - Suite after G21: **695 passed** (`PYTHONPATH=src:.deps /usr/bin/python3 -m
   pytest tests/ -q`).
+
+## 7. G22 (2026-12-29) — repeat-mode map was inverted: Toggle = 0xFFFF (device-proven)
+- **Symptom after G21:** with the 0x04 table finally landing on the right
+  profile/layer, F12 fired ONE Space and then stopped at the cycle wrap
+  (ticks kept firing to +120 s, no second Space; captures 13:56Z and 14:05Z).
+- **Cause:** `MACRO_TYPE_BY_REPEAT` assumed arrMacroType index order
+  (No Repeat, Hold, Toggle) → Toggle = 0x0000. The firmware indexes the vendor
+  array `[0x01, 0xffff, 0x00]` by the Magneton-style enum (Count=0, Toggle=1,
+  Hold=2): Count→0x0001, Toggle→0xFFFF, Hold→0x0000. The pre-G21 selector bug
+  meant the table never landed, so the firmware DEFAULT (toggle) masked this.
+- **Probe** (12 s cycle, only the mode value varied; `--probe` flag):
+  0x0000 → played once; 0x0001 → played once; **0xFFFF → loops**
+  (Space 14:14:10.277 → 22.292 → 34.308 → 46.419, 12.02 s apart). F12 press
+  while looping stops it (toggle), verified 14:17:14 (12 s probe loop stopped).
+- **Fix:** `MACRO_TYPE_BY_REPEAT = {0: 0x0001, 1: 0x0000, 2: 0xFFFF}`,
+  `MACRO_TYPE_WIRE_PAIRS = {0: (00,01), 1: (00,00), 2: (FF,FF)}`; tests updated
+  (test_macros, test_g19_fix2_wire_length, test_multidevice); README protocol
+  table + delay cap (32767) fixed.
+- **Trap:** the new `probe` parameter name collided with the existing local
+  `probe` (config-mirror bytes) → always truthy → the first "final" flash
+  wrote the 12 s probe stream. Renamed to `probe_cycle`.
+- **Final flash:** `--flash-resident --repeat 2 --all-profiles --yes` →
+  `resident-20261229T141722Z-38da3b06.json` (repeat 2 = 0xFFFF, cycle 120000,
+  wire `80142c75302c75302c75302c751c2c00012c`, profiles [1,2,3]).
+- **Device proof:** F12 14:17:50.55 → Space 14:17:50.601; next Space
+  14:19:50.623 = **120.022 s later**, 30 s ticks at +30/+60/+90
+  (`~/.hermes/cache/scratch/f12-final-verify.jsonl`).
+- First press after a flash did not fire a Space (tick+commit only); the
+  second press started the loop immediately — same shape seen 2026-12-28.
+- Suite after G22: **695 passed**.

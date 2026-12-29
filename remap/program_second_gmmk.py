@@ -85,6 +85,18 @@ def two_minute_space_events() -> list[dict]:
     return events
 
 
+def probe_space_events() -> list[dict]:
+    """Fast 9 s probe cycle (same event shape, 3 s steps) for repeat-mode tests."""
+    return [
+        {"down": True, "code": SPACE, "delay": 20},
+        {"down": False, "code": SPACE, "delay": 3000},
+        {"down": False, "code": SPACE, "delay": 3000},
+        {"down": False, "code": SPACE, "delay": 3000},
+        {"down": False, "code": SPACE, "delay": 2980},
+        {"down": False, "code": SPACE, "delay": 1},
+    ]
+
+
 def build_target_matrix() -> tuple[bytes, bytes]:
     codes = bytearray(be.StockGmmkProBackend.default_keymap_table())
     types = bytearray(be.StockGmmkProBackend._default_types())
@@ -244,6 +256,7 @@ def flash_wire_reports(
     repeat: int,
     lights_off: bool,
     profiles: list[int] | None = None,
+    events: list[dict] | None = None,
 ) -> None:
     """Device-proven onboard-flash sequence (WB5092 2026-12-28).
 
@@ -261,7 +274,7 @@ def flash_wire_reports(
     sequence; the final block re-asserts the active profile/layer.
     """
     codes, types = build_target_matrix()
-    events = two_minute_space_events()
+    events = events or two_minute_space_events()
     backend.macros = {MACRO_ID: {"name": "F12 Space 2min", "repeat": repeat, "events": events}}
     backend.macro_slots = {F12_SLOT: MACRO_ID}
     profile_list = list(dict.fromkeys(profiles or [profile]))
@@ -403,7 +416,7 @@ def do_program(repeat: int, yes: bool = False, lights_off: bool = True) -> None:
 
 def do_flash_resident(
     repeat: int, yes: bool = False, lights_off: bool = True, device_id: str | None = None,
-    all_profiles: bool = False,
+    all_profiles: bool = False, probe_cycle: bool = False,
 ) -> None:
     """Flash the 2-minute F12 Toggle Space macro onto the connected board's
     OWN flash — no snapshot, no host software/store needed afterwards.
@@ -440,9 +453,14 @@ def do_flash_resident(
         print("DRY-RUN complete. Pass --yes to write to onboard flash.")
         return
 
-    flash_wire_reports(backend, cfg_path, target_id, profile, layer, repeat, lights_off, profiles=profiles)
+    # NOTE: local name `probe` below holds the config-mirror bytes — the flag
+    # must NOT share that name (it silently truthy-switched to probe events).
+    events = probe_space_events() if probe_cycle else two_minute_space_events()
+    flash_wire_reports(
+        backend, cfg_path, target_id, profile, layer, repeat, lights_off,
+        profiles=profiles, events=events,
+    )
     codes, types = build_target_matrix()
-    events = two_minute_space_events()
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
     out = ARTIFACT_DIR / (
         f"resident-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-"
@@ -489,6 +507,8 @@ def main() -> None:
     p.add_argument("--device-id", help="physical_id to target with --flash-resident")
     p.add_argument("--all-profiles", action="store_true",
                    help="with --flash-resident: write the same config to profiles 1, 2 and 3")
+    p.add_argument("--probe", action="store_true",
+                   help="with --flash-resident: 9 s probe cycle instead of the 2-minute macro")
     p.add_argument("--repeat", type=int, choices=(0, 1, 2), default=2,
                    help="macro repeat mode: 0=No Repeat, 1=Repeat While Holding, 2=Toggle (default)")
     p.add_argument("--yes", action="store_true", help="actually send feature reports in --program")
@@ -503,7 +523,7 @@ def main() -> None:
     elif args.program:
         do_program(args.repeat, args.yes, lights_off)
     elif args.flash_resident:
-        do_flash_resident(args.repeat, args.yes, lights_off, args.device_id, args.all_profiles)
+        do_flash_resident(args.repeat, args.yes, lights_off, args.device_id, args.all_profiles, args.probe)
     else:
         p.print_help()
 

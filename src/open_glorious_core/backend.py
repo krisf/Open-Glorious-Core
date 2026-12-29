@@ -93,16 +93,24 @@ MACRO_DELAY_MAX = 0x7FFF
 MACRO_DELAY_SPLIT_CHUNK = 30000
 MACRO_ID_MAX = 9  # MacroIDs 0..9 shown M1..M10 (product cap, not hardware)
 MACRO_TYPE_TABLE_BYTES_PER_SLOT = 2
-# arrMacroType repeat map (vendor literals, pinned by tests):
-MACRO_TYPE_BY_REPEAT = {0: 0x0001, 1: 0xFFFF, 2: 0x0000}
+# arrMacroType repeat map — DEVICE-PROVEN on the WB5092 2026-12-29 with a
+# 12 s probe cycle (same macro, only the table value varied):
+#   0x0001 = Count / play once            (UI "No Repeat")
+#   0x0000 = Hold  (repeat while held)
+#   0xFFFF = Toggle -> press = loop forever, press again = stop
+# The vendor array [0x01, 0xffff, 0x00] is indexed by the Magneton-style
+# enum (Count=0, Toggle=1, Hold=2): Count->0x0001, Toggle->0xFFFF,
+# Hold->0x0000. An earlier reading assumed index order (No Repeat, Hold,
+# Toggle) -> Toggle=0x0000; once the G21 selector fix made the table land,
+# a Toggle macro played exactly ONE cycle and stopped (13:56Z & 14:05Z
+# captures: Space at t0, ticks, nothing at the +cycle wrap). Probe order:
+# 0x0000 once, 0x0001 once, 0xFFFF repeats (Space 14:14:10 -> 22 -> 34-> 46).
+MACRO_TYPE_BY_REPEAT = {0: 0x0001, 1: 0x0000, 2: 0xFFFF}
 # Wire pairs per slot ([8+i*2], [8+i*2+1]) — BIG-ENDIAN (ground-truth protocol
-# section, plan lines 24-31: "big-endian u16", values 0x0001/0xFFFF/0x0000).
-# NOTE ON THE PLAN'S TEST BULLET: its commit-3 line paraphrases mode 0 as
-# "0 -> 01 00"; that byte order CONTRADICTS the ground-truth section (BE of
-# 0x0001 is 00 01 — the modes 1/2 pairs FF FF/00 00 are order-symmetric and
-# cannot distinguish the two readings). The section labeled "verified against
-# Glorious CORE 2.1 extracted sources — ground truth" wins; tests pin 00 01.
-MACRO_TYPE_WIRE_PAIRS = {0: (0x00, 0x01), 1: (0xFF, 0xFF), 2: (0x00, 0x00)}
+# section: "big-endian u16"). Order-symmetric for 0x0000/0xFFFF; 0x0001 is
+# 00 01 (the plan's stray "01 00" commit-3 bullet is refuted by its own
+# ground-truth section and by the device).
+MACRO_TYPE_WIRE_PAIRS = {0: (0x00, 0x01), 1: (0x00, 0x00), 2: (0xFF, 0xFF)}
 
 # G19-FIX2 (device-proven 2026-11-16, operator present): the NEW G19 commands
 # — per-key layout 0x06, macro type table 0x04, macro data 0x05 — go on the
@@ -273,9 +281,8 @@ def build_macro_type_table_bytes(assignments: dict[int, int]) -> bytes:
 
     ``assignments`` maps slot -> repeat type (0 No Repeat, 1 Repeat While
     Holding, 2 Toggle); the pair emitted at [i*2] is the big-endian
-    arrMacroType literal (0x0001 -> 00 01, 0xFFFF -> FF FF, 0x0000 -> 00 00
-    — see the MACRO_TYPE_WIRE_PAIRS note for the plan's contradictory test
-    bullet). Unassigned slots are 00 00. An EMPTY mapping yields the all-zero
+    arrMacroType literal (0x0001 -> 00 01, 0x0000 -> 00 00, 0xFFFF -> FF FF —
+    device-proven 2026-12-29, see the repeat-map comment; 0xFFFF is Toggle). Unassigned slots are 00 00. An EMPTY mapping yields the all-zero
     table — callers SKIP the send in that case (vendor: the buffer is built
     only when at least one MacroFunction cell exists).
     """

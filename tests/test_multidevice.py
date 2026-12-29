@@ -258,7 +258,7 @@ def test_gui_macro_assign_write_passes_static_mirror_verification(fake_hid, monk
     cmds = [r[1] for r in fake_hid.capture if r[0] == 0x07]
     assert cmds == [0x01, 0x03, 0x04, 0x05, 0x01, 0x01]
     type_reports = [r for r in fake_hid.capture if r[0] == 0x07 and r[1] == 0x04]
-    assert type_reports[0][8 + 12 * 2: 8 + 12 * 2 + 2] == bytes([0x00, 0x00])  # Toggle
+    assert type_reports[0][8 + 12 * 2: 8 + 12 * 2 + 2] == bytes([0xFF, 0xFF])  # Toggle (device-proven 0xFFFF)
     matrix = [r for r in fake_hid.capture if r[0] == 0x07 and r[1] == 0x03][0]
     assert matrix[8 + 12] == 0x05  # macro type at slot 12
     assert matrix[128 + 12] == 0x00  # MacroID 0 at slot 12

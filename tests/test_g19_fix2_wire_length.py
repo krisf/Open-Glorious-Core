@@ -138,7 +138,7 @@ def test_three_layout_pages_in_order_only_byte5_differs(wired) -> None:
 
 def test_macro_type_table_wire_is_256(wired) -> None:
     backend, fake = wired
-    backend.write_macro_type_table(2, 3, {58: 1, 119: 0})
+    backend.write_macro_type_table(2, 3, {58: 2, 119: 0})
     sent = _cmd_reports(fake, CMD_MACRO_TYPE_TABLE)
     assert len(sent) == 1
     wire = sent[0]
@@ -149,7 +149,7 @@ def test_macro_type_table_wire_is_256(wired) -> None:
     # inside the 256-byte wire; slot 58 carries FF FF.
     assert wire[8 + 119 * 2 : 8 + 119 * 2 + 2] == bytes([0x00, 0x01])
     assert wire[8 + 58 * 2 : 8 + 58 * 2 + 2] == bytes([0xFF, 0xFF])
-    full = backend._build_macro_type_table_report(2, 3, {58: 1, 119: 0})
+    full = backend._build_macro_type_table_report(2, 3, {58: 2, 119: 0})
     assert len(full) == MACRO_REPORT_LENGTH == 264, "the BUFFER stays 264"
     assert wire == bytes(full[:256])
 

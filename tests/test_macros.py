@@ -14,9 +14,10 @@ truth, do NOT re-derive):
 * Macro type table = cmd 0x04, 264 bytes, [2]=profile, [3]=layer (1-based —
   the same wire convention as cmd 0x03; vendor `iProfile+1` with 0-based
   internals == our passed value; G21 removed an off-by-one +1 here),
-  two bytes PER SLOT from [8] (big-endian
-  u16): repeat 0 "No Repeat" -> 0x0001, 1 "Repeat While Holding" -> 0xFFFF,
-  2 "Toggle" -> 0x0000; unassigned slots stay 0x0000. With NO macro-assigned
+  two bytes PER SLOT from [8] (big-endian u16): DEVICE-PROVEN 2026-12-29
+  (12 s probe cycle) repeat 0 "No Repeat" -> 0x0001 (plays once),
+  1 "Repeat While Holding" -> 0x0000, 2 "Toggle" -> 0xFFFF (loops);
+  unassigned slots stay 0x0000. With NO macro-assigned
   key the vendor does not build the buffer at all — so we send NOTHING.
   (Plan cross-check: the commit-3 bullet writes repeat 0 as "01 00"; the
   plan's own GROUND-TRUTH protocol section pins big-endian 0x0001, i.e.
@@ -213,10 +214,10 @@ def test_event_shape_rejects():
 # --- cmd 0x04 type table (plan-pinned vectors) ---------------------------------
 
 def test_type_table_report_pinned_profile2_layer3_slots58_12(backend):
-    report = backend._build_macro_type_table_report(2, 3, {58: 1, 12: 0})
+    report = backend._build_macro_type_table_report(2, 3, {58: 2, 12: 0})
     assert len(report) == MACRO_REPORT_LENGTH == 264
     assert bytes(report[:4]) == bytes([0x07, 0x04, 0x02, 0x03])  # 1-based profile/layer as passed
-    # Repeat 1 = 0xFFFF big-endian at slot 58 -> FF FF at [8+116..117].
+    # Repeat 2 = Toggle = 0xFFFF big-endian at slot 58 -> FF FF at [8+116..117].
     assert report[124] == 0xFF and report[125] == 0xFF
     # Repeat 0 = 0x0001 BIG-ENDIAN at slot 12 -> 00 01 at [8+24..25]
     # (ground-truth section wins over the commit-3 bullet's "01 00"; the
@@ -231,12 +232,14 @@ def test_type_table_report_pinned_profile2_layer3_slots58_12(backend):
 
 
 def test_type_table_repeat_modes_big_endian(backend):
-    for repeat, pair in ((0, (0x00, 0x01)), (1, (0xFF, 0xFF)), (2, (0x00, 0x00))):
+    # Device-proven map (2026-12-29): 0 No Repeat -> 0x0001, 1 Hold -> 0x0000,
+    # 2 Toggle -> 0xFFFF.
+    for repeat, pair in ((0, (0x00, 0x01)), (1, (0x00, 0x00)), (2, (0xFF, 0xFF))):
         report = backend._build_macro_type_table_report(1, 1, {7: repeat})
         lo = 8 + 7 * MACRO_TYPE_TABLE_BYTES_PER_SLOT
         hi = lo + 1
         assert (report[lo], report[hi]) == pair, repeat
-        if pair != (0, 0):  # Toggle is 0x0000 — an all-zero table IS the pin
+        if pair != (0, 0):  # Hold is 0x0000 — an all-zero table IS the pin
             assert not any(report[i] for i in range(8, 248) if i not in (lo, hi))
 
 
@@ -429,7 +432,7 @@ def test_apply_zero_macros_is_head_shaped(fake_hid, monkeypatch):
 def test_apply_stages_macros_in_plan_order(fake_hid, monkeypatch):
     controller, _, fake = _controller(fake_hid, monkeypatch)
     assert controller.macro_save(
-        {"id": 3, "name": "combo", "repeat": 1, "events": EVENTS3})["ok"]
+        {"id": 3, "name": "combo", "repeat": 2, "events": EVENTS3})["ok"]
     assert controller.macro_assign({"slot": 20, "id": 3})["ok"]
     fake.capture.clear()
     codes = bytearray(FACTORY)
@@ -456,7 +459,7 @@ def test_apply_stages_macros_in_plan_order(fake_hid, monkeypatch):
     table = _cmd_reports(fake, CMD_MACRO_TYPE_TABLE)[-1]
     assert bytes(table[:4]) == bytes([0x07, 0x04, 0x01, 0x01])  # profile1/layer1 (1-based wire)
     lo = 8 + 20 * 2
-    assert (table[lo], table[lo + 1]) == (0xFF, 0xFF)  # repeat 1, big-endian
+    assert (table[lo], table[lo + 1]) == (0xFF, 0xFF)  # repeat 2 Toggle = 0xFFFF, big-endian
     assert not any(table[i] for i in range(8, 248) if i not in (lo, lo + 1))
 
     data = _cmd_reports(fake, CMD_MACRO_DATA)[-1]
@@ -583,11 +586,11 @@ def test_apply_all_three_repeat_modes_and_macro_id_order(fake_hid, monkeypatch):
 
     table = _cmd_reports(fake, CMD_MACRO_TYPE_TABLE)[-1]
     assert (table[8 + 20 * 2], table[8 + 20 * 2 + 1]) == (0x00, 0x01)  # repeat 0
-    assert (table[8 + 40 * 2], table[8 + 40 * 2 + 1]) == (0xFF, 0xFF)  # repeat 1
-    assert (table[8 + 60 * 2], table[8 + 60 * 2 + 1]) == (0x00, 0x00)  # repeat 2
-    # Header [0..3] + the three FFs + the single 01 are the ONLY nonzero bytes
-    # => EVERY OTHER slot is 00 00, byte-exactly (G19-FIX2: scan the WIRE).
-    assert {i for i in range(len(table)) if table[i]} == {0, 1, 2, 3, 49, 88, 89}
+    assert (table[8 + 40 * 2], table[8 + 40 * 2 + 1]) == (0x00, 0x00)  # repeat 1 (Hold)
+    assert (table[8 + 60 * 2], table[8 + 60 * 2 + 1]) == (0xFF, 0xFF)  # repeat 2 (Toggle)
+    # Header [0..3] + the single 01 pairs (slots 20 & 60) are the ONLY nonzero
+    # bytes => EVERY OTHER slot is 00 00, byte-exactly (G19-FIX2: scan the WIRE).
+    assert {i for i in range(len(table)) if table[i]} == {0, 1, 2, 3, 49, 128, 129}
 
     # Macro cells: type 0x05, code = MacroID; every other cell = HEAD rules.
     matrix = fake.matrices[-1]
