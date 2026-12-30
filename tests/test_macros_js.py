@@ -758,3 +758,68 @@ def test_saved_name_is_value_empty_row_is_placeholder() -> None:
     disabled = re.search(r"\.macro-row-name:disabled \{([^}]*)\}", css)
     assert disabled and "color: var(--muted);" in disabled.group(1)
 
+
+
+# ---------------------------------------------------------------------------
+# G24: Toggle-macro workflow — device-proven two-key pattern + 15-bit templates.
+# ---------------------------------------------------------------------------
+
+def test_periodic_toggle_steps_match_proven_2min_wire() -> None:
+    steps = _eval("buildPeriodicToggleSteps(120000, 44)")
+    assert steps == [
+        {"down": True, "code": 44, "delay": 20},
+        {"down": False, "code": 44, "delay": 30000},
+        {"down": False, "code": 44, "delay": 30000},
+        {"down": False, "code": 44, "delay": 30000},
+        {"down": False, "code": 44, "delay": 29980},
+        {"down": False, "code": 44, "delay": 1},
+    ]
+    wire = "".join(
+        f"{(s['delay'] >> 8) | (0x80 if s['down'] else 0):02x}{s['delay'] & 0xff:02x}{s['code']:02x}"
+        for s in steps
+    )
+    assert wire == "80142c75302c75302c75302c751c2c00012c"
+    assert sum(s["delay"] for s in steps[:-1]) == 120000
+    assert _eval("buildPeriodicToggleSteps(60000, 44)") == [
+        {"down": True, "code": 44, "delay": 20},
+        {"down": False, "code": 44, "delay": 30000},
+        {"down": False, "code": 44, "delay": 29980},
+        {"down": False, "code": 44, "delay": 1},
+    ]
+    assert _eval("buildPeriodicToggleSteps(30000, 44)") == [
+        {"down": True, "code": 44, "delay": 20},
+        {"down": False, "code": 44, "delay": 29980},
+        {"down": False, "code": 44, "delay": 1},
+    ]
+    assert _eval("buildPeriodicToggleSteps(50, 44)") is None
+    assert _eval("buildPeriodicToggleSteps(3600000, 44)") is None  # >82 events
+
+
+def test_toggle_assigned_slots_checklist_and_warning() -> None:
+    assert _eval("macroAssignedSlots({'11': 0, '12': 0, '5': 1}, 0)") == [11, 12]
+    assert _eval("macroAssignedSlots({}, 0)") == []
+    saved = "{'0': {'events': [{'down': true, 'code': 44, 'delay': 50}]}}"
+    checklist = _eval(f"toggleMacroChecklist({saved}, {{'12': 0}}, 0, false, true)")
+    assert [item["done"] for item in checklist] == [True, True, False, False]
+    done = _eval(f"toggleMacroChecklist({saved}, {{'11': 0, '12': 0}}, 0, false, false)")
+    assert [item["done"] for item in done] == [True, True, True, True]
+    assert "separate STOP key" in _eval("toggleMacroWarning({'12': 0}, 0)")
+    assert _eval("toggleMacroWarning({'11': 0, '12': 0}, 0)") is None
+
+
+def test_toggle_workflow_static_pins() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    for eid in (
+        "macro-toggle-helper", "macro-toggle-preset", "macro-toggle-preset-load",
+        "macro-toggle-stop-slot", "macro-toggle-stop-assign",
+        "macro-toggle-checklist", "macro-toggle-warning",
+    ):
+        assert f'id="{eid}"' in html, eid
+    assert "same-key stop can latch" in html
+    css = STYLES_CSS.read_text(encoding="utf-8")
+    assert ".macro-toggle-helper {" in css
+    assert ".macro-toggle-checklist li.is-done" in css
+    js = APP_JS.read_text(encoding="utf-8")
+    assert "toggleStopSlotCandidates" in js and "KEYMAP_SLOT_TABLE" in js
+    assert "renderToggleHelper();" in js
+    assert "buildPeriodicToggleSteps(preset.intervalMs, preset.code)" in js

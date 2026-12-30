@@ -394,9 +394,31 @@
                                     </label>
                                     <label class="macro-repeat-option">
                                         <input type="radio" name="macro-repeat" value="2">
-                                        <span><strong>Toggle</strong><small>Starts on press; presses again to
-                                                stop.</small></span>
+                                        <span><strong>Toggle</strong><small>Starts on press. Use a second key to
+                                                stop — same-key stop can latch on this board.</small></span>
                                     </label>
+                                </div>
+                                <!-- G24: progressive-disclosure Toggle workflow. Shown only when
+                                     Toggle is selected; encodes the device-proven two-key pattern
+                                     and 15-bit split delays so a safe loop is one template click away. -->
+                                <div id="macro-toggle-helper" class="macro-toggle-helper is-hidden">
+                                    <p class="macro-toggle-title">Two-key Toggle setup</p>
+                                    <p class="macro-toggle-copy">Firmware latches when the same key starts and stops
+                                        a Toggle loop. Bind one key to start and a different key to stop.</p>
+                                    <div class="macro-toggle-row">
+                                        <label for="macro-toggle-preset">Loop template</label>
+                                        <select id="macro-toggle-preset" aria-label="Toggle loop template"></select>
+                                        <button id="macro-toggle-preset-load" class="button button-secondary"
+                                            type="button">Load template</button>
+                                    </div>
+                                    <div class="macro-toggle-row">
+                                        <label for="macro-toggle-stop-slot">STOP key</label>
+                                        <select id="macro-toggle-stop-slot" aria-label="STOP key"></select>
+                                        <button id="macro-toggle-stop-assign" class="button button-secondary"
+                                            type="button">Assign STOP</button>
+                                    </div>
+                                    <ol id="macro-toggle-checklist" class="macro-toggle-checklist"></ol>
+                                    <p id="macro-toggle-warning" class="macro-toggle-warning is-hidden" role="status"></p>
                                 </div>
                                 <p class="macro-steps-kicker">Steps <span id="macro-step-count"
                                         class="macro-step-count"></span></p>

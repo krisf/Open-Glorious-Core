@@ -590,6 +590,66 @@ function macroStoreDiffers(macros, macroSlots, snapshot) {
   if (typeof snapshot !== "string") return false;
   return macroStoreSnapshot(macros, macroSlots) !== snapshot;
 }
+
+// G24: Toggle-macro workflow helpers (device-proven WB5092 pattern).
+// The firmware's Toggle mode latches when the SAME key is used to stop and
+// restart; the reliable pattern is one START key plus a separate STOP key,
+// both bound to the same Toggle macro. Delays are 15-bit (1..32767), split
+// into <=30000 ms Up steps, with a 1 ms trailing terminator. For 120000 ms
+// this yields the exact proven bytes 80142c75302c75302c751c2c00012c.
+const MACRO_DELAY_MAX = 32767;
+const MACRO_TOGGLE_SPLIT_CHUNK = 30000;
+const MACRO_TOGGLE_PRESETS = Object.freeze([
+  { id: "space-30s", label: "Space every 30 s", intervalMs: 30000, code: 44, name: "Space every 30s" },
+  { id: "space-60s", label: "Space every 1 min", intervalMs: 60000, code: 44, name: "Space every 1 min" },
+  { id: "space-120s", label: "Space every 2 min (device-proven)", intervalMs: 120000, code: 44, name: "Space every 2 min" },
+]);
+
+function buildPeriodicToggleSteps(intervalMs, code, pressMs) {
+  const interval = Math.round(Number(intervalMs));
+  const key = Number(code) | 0;
+  const press = Math.round(Number(pressMs == null ? 20 : pressMs));
+  if (!Number.isFinite(interval) || interval < 100 || interval > 3600000) return null;
+  if (!Number.isFinite(press) || press < 1 || press > MACRO_DELAY_MAX) return null;
+  if (interval <= press + 1) return null;
+  let remaining = interval - press;
+  const steps = [{ down: true, code: key, delay: press }];
+  while (remaining > MACRO_DELAY_MAX) {
+    const chunk = Math.min(MACRO_TOGGLE_SPLIT_CHUNK, remaining - 1);
+    steps.push({ down: false, code: key, delay: chunk });
+    remaining -= chunk;
+  }
+  steps.push({ down: false, code: key, delay: remaining });
+  steps.push({ down: false, code: key, delay: 1 });
+  return steps.length <= MACRO_MAX_STEPS ? steps : null;
+}
+
+function macroAssignedSlots(macroSlots, id) {
+  const target = Number(id);
+  const slots = macroSlots || {};
+  return Object.keys(slots)
+    .filter((key) => Number(slots[key]) === target)
+    .map((key) => Number(key))
+    .filter((slot) => Number.isInteger(slot) && slot >= 0 && slot < 120)
+    .sort((a, b) => a - b);
+}
+
+function toggleMacroChecklist(macros, macroSlots, id, draftDirty, pendingWrite) {
+  const assigned = macroAssignedSlots(macroSlots, id);
+  return [
+    { label: "Save macro steps", done: macroHasContent(macros && macros[String(id)]) && !draftDirty },
+    { label: "Assign a START key", done: assigned.length >= 1 },
+    { label: "Assign a separate STOP key", done: assigned.length >= 2 },
+    { label: `Click ${MACRO_WRITE_BUTTON_LABEL}`, done: !pendingWrite },
+  ];
+}
+
+function toggleMacroWarning(macroSlots, id) {
+  const assigned = macroAssignedSlots(macroSlots, id);
+  return assigned.length === 1
+    ? "Only one key is assigned. Pressing the same key to stop can wedge this keyboard's toggle until replug — assign a separate STOP key."
+    : null;
+}
 // [PURE-MACRO-END]
 
 function rgbToHex(red, green, blue) {
@@ -2397,6 +2457,13 @@ const macroEl = {
   save: document.getElementById("macro-save"),
   status: document.getElementById("macro-status"),
   footer: document.querySelector(".macro-footer-note"),
+  toggleHelper: document.getElementById("macro-toggle-helper"),
+  togglePreset: document.getElementById("macro-toggle-preset"),
+  togglePresetLoad: document.getElementById("macro-toggle-preset-load"),
+  toggleStopSlot: document.getElementById("macro-toggle-stop-slot"),
+  toggleStopAssign: document.getElementById("macro-toggle-stop-assign"),
+  toggleChecklist: document.getElementById("macro-toggle-checklist"),
+  toggleWarning: document.getElementById("macro-toggle-warning"),
 };
 
 const macro = {
@@ -2764,6 +2831,94 @@ function renderMacroSteps() {
   toggleHidden(macroEl.stepsEmpty, steps.length > 0);
 }
 
+// G24: progressive-disclosure Toggle workflow UI. Everything here is store +
+// draft driven — no device IO beyond the ordinary /api/macro/assign route.
+function populateTogglePresets() {
+  if (!macroEl.togglePreset || macroEl.togglePreset.options.length > 0) return;
+  for (const preset of MACRO_TOGGLE_PRESETS) {
+    const option = document.createElement("option");
+    option.value = preset.id;
+    option.textContent = preset.label;
+    macroEl.togglePreset.appendChild(option);
+  }
+  macroEl.togglePreset.value = "space-120s";
+}
+
+function toggleStopSlotCandidates() {
+  const table = typeof KEYMAP_SLOT_TABLE !== "undefined" ? KEYMAP_SLOT_TABLE : null;
+  if (!table || !Array.isArray(table.rows)) return [];
+  const assigned = new Set(Object.keys(state.macroSlots || {}).map((k) => Number(k)));
+  const out = [];
+  for (const row of table.rows) {
+    for (let i = 0; i < row.slots.length; i += 1) {
+      const slot = row.slots[i];
+      const cap = row.keys[i];
+      if (cap == null || assigned.has(Number(slot))) continue;
+      out.push({ slot: Number(slot), name: String(cap) });
+    }
+  }
+  return out;
+}
+
+function populateToggleStopSlots() {
+  if (!macroEl.toggleStopSlot) return;
+  const previous = macroEl.toggleStopSlot.value;
+  macroEl.toggleStopSlot.innerHTML = "";
+  const candidates = toggleStopSlotCandidates();
+  for (const item of candidates) {
+    const option = document.createElement("option");
+    option.value = String(item.slot);
+    option.textContent = `${item.name} (slot ${item.slot})`;
+    macroEl.toggleStopSlot.appendChild(option);
+  }
+  const preferred = candidates.find((c) => c.slot === 11);
+  const desired = previous || (preferred ? "11" : (candidates[0] ? String(candidates[0].slot) : ""));
+  if (desired && candidates.some((c) => String(c.slot) === desired)) {
+    macroEl.toggleStopSlot.value = desired;
+  }
+}
+
+function renderToggleHelper() {
+  if (!macroEl.toggleHelper) return;
+  const isToggle = Boolean(macro.draft && macro.draft.repeat === 2);
+  toggleHidden(macroEl.toggleHelper, !isToggle);
+  // Visual simplification: Split long delays is only relevant when a draft
+  // actually holds a >15-bit wait (e.g. imported); manual inputs already cap at 32767.
+  const hasLongDelay = Boolean(macro.draft
+    && macro.draft.steps.some((s) => Number(s.delay) > MACRO_DELAY_MAX));
+  toggleHidden(macroEl.splitDelays, !hasLongDelay || macro.recording);
+  if (!isToggle) return;
+  populateTogglePresets();
+  populateToggleStopSlots();
+  const assigned = macroAssignedSlots(state.macroSlots, macro.selectedId);
+  const checklist = toggleMacroChecklist(
+    state.macros, state.macroSlots, macro.selectedId, macroDraftDirty(), macroWritePending(),
+  );
+  macroEl.toggleChecklist.innerHTML = "";
+  for (const item of checklist) {
+    const li = document.createElement("li");
+    li.textContent = item.label;
+    li.classList.toggle("is-done", item.done);
+    macroEl.toggleChecklist.appendChild(li);
+  }
+  const warning = toggleMacroWarning(state.macroSlots, macro.selectedId);
+  setText(macroEl.toggleWarning, warning || "");
+  toggleHidden(macroEl.toggleWarning, !warning);
+  if (macroEl.togglePresetLoad) {
+    macroEl.togglePresetLoad.disabled = macro.busy || macro.recording || !macroEl.togglePreset.options.length;
+  }
+  if (macroEl.toggleStopAssign) {
+    macroEl.toggleStopAssign.disabled = macro.busy || macro.recording
+      || !macroHasContent(state.macros[String(macro.selectedId)])
+      || !macroEl.toggleStopSlot.options.length;
+  }
+  if (macroEl.toggleStopSlot) macroEl.toggleStopSlot.disabled = macro.busy || macro.recording;
+  if (macroEl.togglePreset) macroEl.togglePreset.disabled = macro.busy || macro.recording;
+  macroEl.toggleStopAssign.title = assigned.length < 1
+    ? "Save the macro and assign a START key in the Remap drawer first"
+    : "Bind this free key to the same Toggle macro so it reliably stops playback";
+}
+
 function renderMacroPanel() {
   if (!macroEl.list) return;
   macroEl.list.innerHTML = "";
@@ -2837,6 +2992,7 @@ function renderMacroPanel() {
   const hasEditor = macro.selectedId !== null && macro.draft !== null;
   toggleHidden(macroEl.editor, !hasEditor);
   toggleHidden(macroEl.empty, hasEditor);
+  renderToggleHelper();
   if (!hasEditor) return;
   const draft = macro.draft;
   const name = draft.name.trim();
@@ -2924,6 +3080,35 @@ if (macroEl.repeatGroup) {
     if (!macro.draft || macro.recording) return;
     const checked = macroEl.repeatGroup.querySelector('input[name="macro-repeat"]:checked');
     if (checked) macro.draft.repeat = Number.parseInt(checked.value, 10) || 0;
+    renderToggleHelper();
+  });
+}
+if (macroEl.togglePresetLoad) {
+  macroEl.togglePresetLoad.addEventListener("click", () => {
+    if (!macro.draft || macro.busy || macro.recording) return;
+    const preset = MACRO_TOGGLE_PRESETS.find((p) => p.id === macroEl.togglePreset.value);
+    if (!preset) return;
+    const steps = buildPeriodicToggleSteps(preset.intervalMs, preset.code);
+    if (!steps) {
+      setMacroStatus("That template exceeds the 82-step firmware limit.");
+      return;
+    }
+    macro.draft.repeat = 2;
+    macro.draft.steps = steps;
+    macro.draft.name = preset.name;
+    setMacroStatus("Template loaded — Save macro, assign START and STOP keys, "
+      + `then click ${MACRO_WRITE_BUTTON_LABEL}.`);
+    renderMacroPanel();
+  });
+}
+if (macroEl.toggleStopAssign) {
+  macroEl.toggleStopAssign.addEventListener("click", async () => {
+    if (!macro.draft || macro.busy || macro.recording || macro.selectedId === null) return;
+    const slot = Number.parseInt(macroEl.toggleStopSlot.value, 10);
+    if (!Number.isInteger(slot)) return;
+    const result = await postMacroRoute("/api/macro/assign", { slot, id: macro.selectedId });
+    setMacroStatus(result.message || "");
+    renderMacroPanel();
   });
 }
 

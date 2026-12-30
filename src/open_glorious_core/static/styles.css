@@ -1813,3 +1813,103 @@ output {
     font-size: 0.8rem;
     line-height: 1.5;
 }
+
+/* G24: progressive-disclosure Toggle setup — one compact card, shown only
+   when Toggle is selected. Uses the existing panel tokens so it reads as
+   part of the editor, not a modal or a second wizard. */
+.macro-toggle-helper {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 16px;
+    border: 1px solid rgba(243, 154, 35, 0.32);
+    border-radius: var(--radius-md);
+    background: rgba(243, 154, 35, 0.06);
+}
+
+.macro-toggle-title {
+    margin: 0;
+    color: var(--accent);
+    font-size: 0.82rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.macro-toggle-copy {
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.8rem;
+    line-height: 1.5;
+}
+
+.macro-toggle-row {
+    display: grid;
+    grid-template-columns: 90px minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: center;
+}
+
+.macro-toggle-row label {
+    color: var(--text);
+    font-size: 0.8rem;
+    font-weight: 600;
+}
+
+.macro-toggle-row select {
+    min-width: 0;
+    padding: 7px 10px;
+    border: 1px solid var(--panel-border);
+    border-radius: 8px;
+    background: var(--bg-soft);
+    color: var(--text);
+    font-size: 0.82rem;
+}
+
+.macro-toggle-checklist {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 14px;
+    margin: 2px 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.macro-toggle-checklist li {
+    color: var(--muted);
+    font-size: 0.78rem;
+    line-height: 1.45;
+}
+
+.macro-toggle-checklist li::before {
+    content: "○ ";
+    color: var(--muted);
+}
+
+.macro-toggle-checklist li.is-done {
+    color: var(--success);
+}
+
+.macro-toggle-checklist li.is-done::before {
+    content: "✓ ";
+    color: var(--success);
+}
+
+.macro-toggle-warning {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(243, 154, 35, 0.14);
+    color: var(--accent);
+    font-size: 0.78rem;
+    line-height: 1.45;
+}
+
+@media (max-width: 700px) {
+    .macro-toggle-row {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    .macro-toggle-checklist {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
